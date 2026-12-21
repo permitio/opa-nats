@@ -93,6 +93,17 @@ func (c *Config) Validate() error {
 	if c.Bucket == "" {
 		return fmt.Errorf("bucket is required")
 	}
+	if (c.TLSCert == "") != (c.TLSKey == "") {
+		return fmt.Errorf("tls_cert and tls_key must be provided together")
+	}
+	if c.RootTenant != "" {
+		if err := validateTenant(c.RootTenant); err != nil {
+			return fmt.Errorf("invalid root_tenant: %w", err)
+		}
+	}
+	if c.MaxBucketsWatchers < 0 {
+		return fmt.Errorf("max_bucket_watchers cannot be negative")
+	}
 
 	return nil
 }

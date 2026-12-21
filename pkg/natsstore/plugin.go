@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/open-policy-agent/opa/v1/ast"
@@ -29,7 +30,7 @@ func getDataCacheKey(bucketName string) string {
 
 // PluginFactory creates and manages NATS K/V store plugin instances.
 type PluginFactory struct {
-	logger        logging.Logger
+	mu            sync.RWMutex
 	originalStore storage.Store
 	// Keep a reference to the current plugin's bucket data manager for builtin functions
 	currentPlugin *Plugin
@@ -50,12 +51,13 @@ func (f *PluginFactory) watchBucketBuiltin(bctx rego.BuiltinContext, inputTerm *
 	bucketName := string(bucketNameValue)
 
 	// If no bucket data manager is available (e.g., during tests), return false
-	if f == nil || f.getBucketDataManager() == nil {
+	bdm := f.getBucketDataManager()
+	if bdm == nil {
 		return ast.BooleanTerm(false), nil
 	}
 
 	// Check if bucket is already being watched
-	if f.getBucketDataManager().watcherManager.HasWatcher(bucketName) {
+	if bdm.watcherManager.HasWatcher(bucketName) {
 		return ast.BooleanTerm(true), nil
 	}
 
@@ -78,12 +80,8 @@ func (f *PluginFactory) watchBucketBuiltin(bctx rego.BuiltinContext, inputTerm *
 
 	// Start watching asynchronously (no OPA store writes during query)
 	go func() {
-		bdm := f.getBucketDataManager()
-		if bdm != nil {
-			if _, err := bdm.watcherManager.GetOrCreateWatcher(bucketName, f.originalStore); err != nil {
-				// Log error but don't fail the query
-				f.logger.Error("Failed to start watcher for bucket %s: %v", bucketName, err)
-			}
+		if _, err := bdm.watcherManager.GetOrCreateWatcher(bucketName, f.Store()); err != nil {
+			bdm.logger.Error("Failed to start watcher for bucket %s: %v", bucketName, err)
 		}
 	}()
 
@@ -116,7 +114,9 @@ func (f *PluginFactory) getDataBuiltin(bctx rego.BuiltinContext, bucketTerm *ast
 	}
 
 	// Cache miss - load directly from NATS with warning
-	f.logger.Warn("Warning: Cache miss for bucket %s, key %s. Loading directly from NATS.\n", bucketName, dotNotationKey)
+	if bdm := f.getBucketDataManager(); bdm != nil {
+		bdm.logger.Warn("Cache miss for bucket %s, key %s. Loading from NATS.", bucketName, dotNotationKey)
+	}
 
 	bucketGjson, err := f.loadTenantAsGJSON(bctx.Context, bucketName)
 	if err != nil {
@@ -263,6 +263,8 @@ func (f *PluginFactory) RegisterBuiltin() {
 
 func (f *PluginFactory) Store() storage.Store {
 	// Return the original store since we're injecting data into it
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	return f.originalStore
 }
 
@@ -272,7 +274,6 @@ func (f *PluginFactory) Validate(manager *plugins.Manager, config []byte) (any, 
 	if logger == nil {
 		logger = logging.New() // Create a default logger for testing scenarios
 	}
-	f.logger = logger
 
 	// Start with empty config to properly validate required fields
 	pluginConfig := &Config{}
@@ -298,16 +299,17 @@ func (f *PluginFactory) Validate(manager *plugins.Manager, config []byte) (any, 
 
 	logger.Info("Validated NATS K/V store plugin config, attempting to connect")
 
-	// Store reference to original store
-	f.originalStore = manager.Store
-
-	// Create the bucket data manager during plugin creation
-	_, err := NewNATSClient(pluginConfig, logger)
+	// Only probe connectivity here. New opens the plugin's long-lived connection.
+	client, err := NewNATSClient(pluginConfig, logger)
 	if err != nil {
 		logger.Error("Failed to connect to NATS: %v", err)
 		return nil, fmt.Errorf("failed to connect to NATS: %w", err)
 	}
 
+	client.conn.Close()
+	f.mu.Lock()
+	f.originalStore = manager.Store
+	f.mu.Unlock()
 	return pluginConfig, nil
 }
 
@@ -358,13 +360,20 @@ func (f *PluginFactory) New(manager *plugins.Manager, config any) plugins.Plugin
 	}
 
 	// Set the current plugin reference for builtin functions
+	f.mu.Lock()
 	f.currentPlugin = plugin
+	f.mu.Unlock()
 
 	return plugin
 }
 
-// getBucketDataManager returns the current plugin's bucket data manager for builtin functions
+// getBucketDataManager returns the current plugin's bucket data manager for builtin functions.
 func (f *PluginFactory) getBucketDataManager() *BucketDataManager {
+	if f == nil {
+		return nil
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	if f.currentPlugin != nil {
 		return f.currentPlugin.bucketDataManager
 	}
@@ -441,7 +450,9 @@ func (p *Plugin) Reconfigure(ctx context.Context, config any) {
 		return
 	}
 
+	p.factory.mu.Lock()
 	p.bucketDataManager = bucketDataManager
+	p.factory.mu.Unlock()
 
 	p.logger.Info("NATS K/V data injection plugin reconfigured successfully")
 }

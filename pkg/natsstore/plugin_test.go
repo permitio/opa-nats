@@ -13,10 +13,11 @@ import (
 
 func TestPluginFactory_Validate(t *testing.T) {
 	factory := NewPluginFactory()
+	url := startJetStream(t).ClientURL()
 
 	// Test with minimal config
 	minimalConfig := map[string]interface{}{
-		"server_url":  "nats://localhost:4222",
+		"server_url":  url,
 		"bucket":      "DATA",
 		"root_tenant": "test_bucket",
 	}
@@ -39,15 +40,16 @@ func TestPluginFactory_Validate(t *testing.T) {
 	// Check that it's the right type
 	config, ok := validatedConfig.(*Config)
 	require.True(t, ok)
-	assert.Equal(t, "nats://localhost:4222", config.ServerURL)
+	assert.Equal(t, url, config.ServerURL)
 	assert.Equal(t, "test_bucket", config.RootTenant)
 }
 
 func TestPluginFactory_New(t *testing.T) {
 	factory := NewPluginFactory()
+	url := startJetStream(t).ClientURL()
 
 	config := DefaultConfig()
-	config.ServerURL = "nats://localhost:4222"
+	config.ServerURL = url
 	config.Bucket = "POLICY_DATA"
 	config.RootTenant = "test_bucket"
 
@@ -58,17 +60,19 @@ func TestPluginFactory_New(t *testing.T) {
 
 	// Create the plugin
 	plugin := factory.New(manager, config)
-	assert.NotNil(t, plugin)
+	require.NotNil(t, plugin)
 
 	// Check that it's the right type
+	t.Cleanup(func() { plugin.Stop(t.Context()) })
 	natsPlugin, ok := plugin.(*Plugin)
-	assert.True(t, ok)
+	require.True(t, ok)
 	assert.Equal(t, manager, natsPlugin.manager)
 	assert.Equal(t, config, natsPlugin.config)
 }
 
 func TestPlugin_ConfigValidation(t *testing.T) {
 	factory := NewPluginFactory()
+	url := startJetStream(t).ClientURL()
 	manager := &plugins.Manager{Store: inmem.New()}
 
 	tests := []struct {
@@ -79,7 +83,7 @@ func TestPlugin_ConfigValidation(t *testing.T) {
 		{
 			name: "valid minimal config with root tenant",
 			config: map[string]interface{}{
-				"server_url":  "nats://localhost:4222",
+				"server_url":  url,
 				"bucket":      "DATA",
 				"root_tenant": "test_tenant",
 			},
@@ -95,14 +99,14 @@ func TestPlugin_ConfigValidation(t *testing.T) {
 		{
 			name: "missing bucket",
 			config: map[string]interface{}{
-				"server_url": "nats://localhost:4222",
+				"server_url": url,
 			},
 			expectError: true,
 		},
 		{
 			name: "valid config with max_bucket_watchers",
 			config: map[string]interface{}{
-				"server_url":          "nats://localhost:4222",
+				"server_url":          url,
 				"bucket":              "DATA",
 				"max_bucket_watchers": 5,
 			},
@@ -128,21 +132,20 @@ func TestPlugin_ConfigValidation(t *testing.T) {
 func TestPlugin_DataInjectionArchitecture(t *testing.T) {
 	logger := logging.Get()
 	factory := NewPluginFactory()
+	url := startJetStream(t).ClientURL()
 
 	// Create a minimal config for data injection testing
 	config := DefaultConfig()
-	config.ServerURL = "nats://localhost:4222"
+	config.ServerURL = url
 	config.Bucket = "POLICY_DATA"
 	config.RootTenant = "test_bucket"
-
-	// Note: Since we can't test actual NATS connectivity without a NATS server,
-	// this test focuses on the plugin architecture and configuration validation
 
 	manager := &plugins.Manager{
 		Store: inmem.New(),
 	}
 
 	// Validate config
+	// #nosec G117 -- Test fixture sets no credentials. Only the local round trip is tested.
 	configBytes, err := json.Marshal(config)
 	require.NoError(t, err)
 
@@ -159,6 +162,7 @@ func TestPlugin_DataInjectionArchitecture(t *testing.T) {
 	plugin := factory.New(manager, validatedConfig)
 	require.NotNil(t, plugin)
 
+	t.Cleanup(func() { plugin.Stop(t.Context()) })
 	natsPlugin, ok := plugin.(*Plugin)
 	require.True(t, ok)
 	assert.NotNil(t, natsPlugin.bucketDataManager)
@@ -177,6 +181,3 @@ func TestDefaultConfig(t *testing.T) {
 	// Bucket has no implicit default: it is mandatory and must be set explicitly.
 	assert.Equal(t, "", config.Bucket)
 }
-
-// Note: Integration tests with actual NATS server would go in a separate file
-// with build tags (e.g., +build integration) and would require a running NATS server with JetStream enabled.

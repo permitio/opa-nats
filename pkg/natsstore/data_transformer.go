@@ -18,7 +18,7 @@ type DataTransformer struct {
 	logger logging.Logger
 }
 
-// NewDataTransformer creates a new data transformer
+// NewDataTransformer creates a new data transformer.
 func NewDataTransformer(logger logging.Logger) (*DataTransformer, error) {
 	return &DataTransformer{logger: logger}, nil
 }
@@ -53,7 +53,7 @@ func (dt *DataTransformer) NATSKeyToOPAPath(fullKey string, isRoot bool) (storag
 	return path, nil
 }
 
-// LoadBucketDataBulk loads all keys for a bucket from NATS and stores them in OPA store
+// LoadBucketDataBulk loads all keys for a bucket from NATS and stores them in OPA store.
 func (dt *DataTransformer) LoadBucketDataBulk(ctx context.Context, bucketName string, natsClient *NATSClient, opaStore storage.Store, isRoot bool) (err error) {
 	dt.logger.Debug("Loading bulk data for bucket: %s", bucketName)
 
@@ -187,12 +187,12 @@ func (dt *DataTransformer) updateOPAStore(ctx context.Context, opaPath storage.P
 	return nil
 }
 
-// ensureParentPaths creates all parent paths needed for the given path recursively
+// ensureParentPaths creates all parent paths needed for the given path recursively.
 func (dt *DataTransformer) ensureParentPaths(ctx context.Context, opaPath storage.Path, opaStore storage.Store, txn storage.Transaction) error {
 	return dt.ensureParentPathsRecursive(ctx, opaPath, len(opaPath)-1, opaStore, txn)
 }
 
-// ensureParentPathsRecursive works bottom-up to find the deepest missing parent and create the full structure
+// ensureParentPathsRecursive works bottom-up to find the deepest missing parent and create the full structure.
 func (dt *DataTransformer) ensureParentPathsRecursive(ctx context.Context, fullPath storage.Path, currentDepth int, opaStore storage.Store, txn storage.Transaction) error {
 	if currentDepth <= 0 {
 		// We've reached the root, create the structure from here
@@ -217,7 +217,7 @@ func (dt *DataTransformer) ensureParentPathsRecursive(ctx context.Context, fullP
 	return fmt.Errorf("failed to read parent path %v: %w", parentPath, err)
 }
 
-// createNestedStructure creates the nested object structure from the existing parent down to the target path
+// createNestedStructure creates the nested object structure from the existing parent down to the target path.
 func (dt *DataTransformer) createNestedStructure(ctx context.Context, fullPath storage.Path, existingDepth int, opaStore storage.Store, txn storage.Transaction) error {
 	if existingDepth >= len(fullPath)-1 {
 		// Nothing to create
@@ -236,7 +236,7 @@ func (dt *DataTransformer) createNestedStructure(ctx context.Context, fullPath s
 
 		// Create nested objects for each missing level
 		for i := 0; i < len(fullPath)-1; i++ {
-			key := string(fullPath[i])
+			key := fullPath[i]
 			if i == len(fullPath)-2 {
 				// This is the direct parent of our target, create empty object
 				currentObj[key] = map[string]interface{}{}
@@ -250,7 +250,7 @@ func (dt *DataTransformer) createNestedStructure(ctx context.Context, fullPath s
 
 		// Write the first level
 		pathToCreate = fullPath[:1]
-		valueToWrite = obj[string(fullPath[0])]
+		valueToWrite = obj[fullPath[0]]
 	} else {
 		// Starting from an existing parent
 		obj = map[string]interface{}{}
@@ -258,7 +258,7 @@ func (dt *DataTransformer) createNestedStructure(ctx context.Context, fullPath s
 
 		// Create nested objects for each missing level
 		for i := existingDepth; i < len(fullPath)-1; i++ {
-			key := string(fullPath[i])
+			key := fullPath[i]
 			if i == len(fullPath)-2 {
 				// This is the direct parent of our target, create empty object
 				currentObj[key] = map[string]interface{}{}
@@ -272,7 +272,7 @@ func (dt *DataTransformer) createNestedStructure(ctx context.Context, fullPath s
 
 		// Write the nested structure
 		pathToCreate = fullPath[:existingDepth+1]
-		valueToWrite = obj[string(fullPath[existingDepth])]
+		valueToWrite = obj[fullPath[existingDepth]]
 	}
 
 	if err := opaStore.Write(ctx, txn, storage.AddOp, pathToCreate, valueToWrite); err != nil {
@@ -285,7 +285,7 @@ func (dt *DataTransformer) createNestedStructure(ctx context.Context, fullPath s
 	return nil
 }
 
-// loadSingleKey loads a single key from NATS KV and stores it in OPA store
+// loadSingleKey loads a single key from NATS KV and stores it in OPA store.
 func (dt *DataTransformer) loadSingleKey(ctx context.Context, natsKey string, kv nats.KeyValue, opaStore storage.Store, txn storage.Transaction, isRoot bool) error {
 	// Get value from NATS
 	entry, err := kv.Get(natsKey)
@@ -314,7 +314,7 @@ func (dt *DataTransformer) loadSingleKey(ctx context.Context, natsKey string, kv
 	return nil
 }
 
-// InjectDataToOPAStore converts NATS data to OPA store writes (for watch updates)
+// InjectDataToOPAStore converts NATS data to OPA store writes (for watch updates).
 func (dt *DataTransformer) InjectDataToOPAStore(ctx context.Context, opaStore storage.Store, bucketName string, natsKey string, value any, isRoot bool) error {
 	// Convert NATS key to OPA path
 	opaPath, err := dt.NATSKeyToOPAPath(natsKey, isRoot)

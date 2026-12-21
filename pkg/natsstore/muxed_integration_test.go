@@ -1,11 +1,5 @@
 //go:build integration
 
-// Integration tests that talk to a real NATS/JetStream server. Run with
-//
-//	go test -tags=integration ./...
-//
-// They are excluded from the default unit suite so a plain `go test ./...` on a
-// host that happens to have NATS on :4222 doesn't create/delete real KV buckets.
 package natsstore
 
 import (
@@ -20,31 +14,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// dialJetStreamOrSkip connects to a local NATS server with JetStream, or skips
-// the test when none is reachable (so the unit suite stays runnable offline).
-func dialJetStreamOrSkip(t *testing.T) (*nats.Conn, nats.JetStreamContext) {
-	t.Helper()
-	nc, err := nats.Connect("nats://localhost:4222", nats.Timeout(time.Second))
-	if err != nil {
-		t.Skipf("no NATS server at localhost:4222: %v", err)
-	}
-	js, err := nc.JetStream()
-	require.NoError(t, err)
-	return nc, js
-}
-
 // TestMuxedTenantIsolation_Integration exercises the real NATS-touching paths:
 // a single muxed bucket "DATA" with keys "<tenant>.<...>", verifying that
 // per-tenant access reads ONLY that tenant's slice and lands at the same OPA
 // path as the old bucket-per-tenant layout (data.nats.kv.<tenant>.<...>).
 func TestMuxedTenantIsolation_Integration(t *testing.T) {
-	nc, js := dialJetStreamOrSkip(t)
-	defer nc.Close()
+	srv := startJetStream(t)
+	nc, err := nats.Connect(srv.ClientURL(), nats.Timeout(time.Second))
+	require.NoError(t, err)
+	t.Cleanup(nc.Close)
+	js, err := nc.JetStream()
+	require.NoError(t, err)
 
-	_ = js.DeleteKeyValue("DATA")
 	kv, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "DATA", History: 1})
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = js.DeleteKeyValue("DATA") })
 
 	_, err = kv.PutString("t1.members", `["alice","bob"]`)
 	require.NoError(t, err)
@@ -54,9 +37,11 @@ func TestMuxedTenantIsolation_Integration(t *testing.T) {
 	require.NoError(t, err)
 
 	cfg := DefaultConfig()
+	cfg.ServerURL = srv.ClientURL()
 	cfg.Bucket = "DATA"
 	client, err := NewNATSClient(cfg, logging.Get())
 	require.NoError(t, err)
+	t.Cleanup(client.conn.Close)
 
 	t.Run("tenantKeys returns only the tenant's slice", func(t *testing.T) {
 		k1, err := client.tenantKeys(context.Background(), "t1")

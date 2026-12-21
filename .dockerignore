@@ -1,0 +1,6 @@
+# Send only inputs for the Go builder, excluding local credentials, Git data and examples.
+**
+!go.mod
+!go.sum
+!cmd/opa-nats/*.go
+!pkg/**/*.go

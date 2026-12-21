@@ -26,6 +26,7 @@ type stubKeyWatcher struct {
 	stopGate chan struct{}
 }
 
+func (s *stubKeyWatcher) Error() <-chan error                { return nil }
 func (s *stubKeyWatcher) Updates() <-chan nats.KeyValueEntry { return s.updates }
 func (s *stubKeyWatcher) Stop() error {
 	if s.stopGate != nil {
@@ -40,13 +41,11 @@ func (s *stubKeyWatcher) Context() context.Context { return context.Background()
 // Used by tests that exercise the watchLoop handshake or the manager's
 // eviction-Stop path.
 func newRealBucketWatcher(name string, store storage.Store, kw nats.KeyWatcher) *BucketWatcher {
-	ctx, cancel := context.WithCancel(context.Background())
 	return &BucketWatcher{
 		bucketName:        name,
 		opaStore:          store,
 		logger:            logging.Get(),
-		ctx:               ctx,
-		cancel:            cancel,
+		ctx:               context.Background(),
 		watcher:           kw,
 		started:           true,
 		stopReq:           make(chan struct{}),
@@ -244,8 +243,8 @@ func TestGetOrCreateWatcher_DoesNotDeadlockOnReader(t *testing.T) {
 
 	// Sanity-check that the writer is in fact blocked.
 	select {
-	case <-created:
-		t.Fatalf("GetOrCreateWatcher returned before reader released RLock — test setup is wrong")
+	case err := <-created:
+		t.Fatalf("GetOrCreateWatcher returned before reader released RLock: %v", err)
 	case <-time.After(200 * time.Millisecond):
 		// good, writer is blocked on the store WLock
 	}
@@ -332,10 +331,10 @@ func TestGetOrCreateWatcher_DoesNotDeadlockOnEviction(t *testing.T) {
 	// Sanity-check the gate is actually holding the eviction's Stop in
 	// flight: created must not return while stopGate is held.
 	select {
-	case <-created:
+	case err := <-created:
 		close(hasStop)
 		<-hasDone
-		t.Fatal("eviction completed before stopGate released — test setup wrong")
+		t.Fatalf("eviction completed before stopGate released: %v", err)
 	case <-time.After(150 * time.Millisecond):
 		// good — eviction is gated, HasWatcher loop has had time to assert
 	}
@@ -424,7 +423,7 @@ func TestGetOrCreateWatcher_SerializesSameBucket(t *testing.T) {
 	gotWatchers := make([]*BucketWatcher, goroutines)
 	gotErrs := make([]error, goroutines)
 	for i := 0; i < goroutines; i++ {
-		i := i
+
 		go func() {
 			defer wg.Done()
 			gotWatchers[i], gotErrs[i] = m.GetOrCreateWatcher("racy", inmem.New())
@@ -506,4 +505,18 @@ func TestStop_DrainsInflightCreates(t *testing.T) {
 	_, err := m.GetOrCreateWatcher("post-stop", inmem.New())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "stopping")
+}
+
+func TestWatcherClosedUpdatesExit(t *testing.T) {
+	updates := make(chan nats.KeyValueEntry)
+	watcher := newRealBucketWatcher("closed", inmem.New(), &stubKeyWatcher{updates: updates})
+	go watcher.watchLoop()
+	close(updates)
+	select {
+	case <-watcher.watcherLoopExited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watch loop kept reading a closed subscription")
+	}
+	// The bucket never materialized. Aborting its cleanup must not also commit.
+	require.NoError(t, watcher.Stop())
 }

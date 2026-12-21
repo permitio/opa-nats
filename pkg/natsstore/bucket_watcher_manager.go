@@ -29,7 +29,6 @@ type BucketWatcher struct {
 	opaStore          storage.Store // Reference to OPA store for data injection
 	logger            logging.Logger
 	ctx               context.Context
-	cancel            context.CancelFunc
 	mu                sync.RWMutex
 	started           bool
 	stopReq           chan struct{}
@@ -39,19 +38,14 @@ type BucketWatcher struct {
 
 // NewBucketWatcher creates a new bucket-specific watcher.
 func NewBucketWatcher(bucketName string, natsClient *NATSClient, logger logging.Logger, dataTransformer *DataTransformer, opaStore storage.Store, isRoot bool) (*BucketWatcher, error) {
-	ctx, cancel := context.WithCancel(context.Background())
-
 	watcher := &BucketWatcher{
-		bucketName:        bucketName,
-		natsClient:        natsClient,
-		dataTransformer:   dataTransformer,
-		opaStore:          opaStore,
-		logger:            logger,
-		ctx:               ctx,
-		cancel:            cancel,
-		isRoot:            isRoot,
-		stopReq:           make(chan struct{}),
-		watcherLoopExited: make(chan struct{}),
+		bucketName:      bucketName,
+		natsClient:      natsClient,
+		dataTransformer: dataTransformer,
+		opaStore:        opaStore,
+		logger:          logger,
+		ctx:             context.Background(),
+		isRoot:          isRoot,
 	}
 
 	return watcher, nil
@@ -89,6 +83,9 @@ func (gw *BucketWatcher) Start() error {
 		return fmt.Errorf("failed to create watcher for tenant %s: %w", gw.bucketName, err)
 	}
 
+	// Stop closes both channels. Each successful start owns a fresh pair.
+	gw.stopReq = make(chan struct{})
+	gw.watcherLoopExited = make(chan struct{})
 	gw.watcher = watcher
 	gw.started = true
 
@@ -110,23 +107,17 @@ func (gw *BucketWatcher) cleanOPAStore() error {
 	if err != nil {
 		return fmt.Errorf("failed to create transaction: %w", err)
 	}
-	defer func() {
-		if err != nil {
-			gw.opaStore.Abort(gw.ctx, txn)
-			gw.logger.Error("Aborting clean transaction: %v", err)
+	path := storage.Path{"nats", "kv", gw.bucketName}
+	if err := gw.opaStore.Write(gw.ctx, txn, storage.RemoveOp, path, nil); err != nil {
+		gw.opaStore.Abort(gw.ctx, txn)
+		if storage.IsNotFound(err) {
+			return nil
 		}
-		if err := gw.opaStore.Commit(gw.ctx, txn); err != nil {
-			gw.logger.Error("Failed to commit clean transaction: %v", err)
-		} else {
-			gw.logger.Debug("Committed clean transaction")
-		}
-	}()
-
-	err = gw.opaStore.Write(gw.ctx, txn, storage.RemoveOp, storage.Path{"nats", "kv", gw.bucketName}, nil)
-	if err != nil {
-		return fmt.Errorf("failed to write to OPA store: %w", err)
+		return fmt.Errorf("failed to remove cached bucket: %w", err)
 	}
-
+	if err := gw.opaStore.Commit(gw.ctx, txn); err != nil {
+		return fmt.Errorf("failed to commit clean transaction: %w", err)
+	}
 	return nil
 }
 
@@ -173,7 +164,10 @@ func (gw *BucketWatcher) watchLoop() {
 		select {
 		case <-gw.stopReq:
 			return
-		case entry := <-gw.watcher.Updates():
+		case entry, ok := <-gw.watcher.Updates():
+			if !ok {
+				return
+			}
 			if entry == nil {
 				continue
 			}
