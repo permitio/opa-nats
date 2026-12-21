@@ -436,12 +436,12 @@ func TestClientErrorsHideDetails(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(client.conn.Close)
 
-	const private = "nats://fixture-user:fixture-password@127.0.0.1"
+	const private = "text that came from the server"
 	report := client.conn.Opts.AsyncErrorCB
 	report(client.conn, nil, fmt.Errorf("%w: %s", nats.ErrPermissionViolation, private))
 	report(client.conn, nil, errors.New(private))
 	assert.Equal(t, []string{"NATS client error: " + nats.ErrPermissionViolation.Error()}, logger.atLevel(logging.Warn))
-	assert.NotContains(t, strings.Join(logger.all(), "\n"), "fixture")
+	assert.NotContains(t, strings.Join(logger.all(), "\n"), private)
 }
 
 func TestReconfigureKeepsReportingStatus(t *testing.T) {
