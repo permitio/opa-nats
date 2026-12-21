@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -297,6 +298,15 @@ func (f *PluginFactory) Validate(manager *plugins.Manager, config []byte) (any, 
 		return nil, fmt.Errorf("invalid plugin config: %w", err)
 	}
 
+	// Deployed configurations still contain these settings, so they stay valid.
+	var settings map[string]json.RawMessage
+	_ = json.Unmarshal(config, &settings) // It was parsed into pluginConfig above.
+	unused := slices.DeleteFunc([]string{"ttl", "refresh_interval", "max_reconnect_attempts"},
+		func(name string) bool { return settings[name] == nil })
+	if len(unused) > 0 {
+		logger.Warn("NATS settings that have no effect: %s", strings.Join(unused, ", "))
+	}
+
 	logger.Info("Validated NATS K/V store plugin config, attempting to connect")
 
 	// Only probe connectivity here. New opens the plugin's long-lived connection.
@@ -405,8 +415,19 @@ func (p *Plugin) Start(ctx context.Context) error {
 		}
 	}
 
+	p.reportHealth("")
+	p.bucketDataManager.natsClient.updateHealth(func() { p.bucketDataManager.natsClient.plugin = p })
 	p.logger.Info("NATS plugin started successfully")
 	return nil
+}
+
+// reportHealth sets the plugin status, which only GET /health?plugins looks at.
+func (p *Plugin) reportHealth(problem string) {
+	state := plugins.StateOK
+	if problem != "" {
+		state = plugins.StateErr
+	}
+	p.manager.UpdatePluginStatus(PluginName, &plugins.Status{State: state, Message: problem})
 }
 
 // Stop shuts down the plugin.
@@ -434,6 +455,7 @@ func (p *Plugin) Reconfigure(ctx context.Context, config any) {
 	if err := p.bucketDataManager.Stop(ctx); err != nil {
 		p.logger.Error("Error stopping bucket data manager during reconfiguration: %v", err)
 	}
+	p.reportHealth("reconfiguring")
 
 	// Update configuration
 	p.config = newConfig
@@ -453,6 +475,8 @@ func (p *Plugin) Reconfigure(ctx context.Context, config any) {
 	p.factory.mu.Lock()
 	p.bucketDataManager = bucketDataManager
 	p.factory.mu.Unlock()
+	p.reportHealth("")
+	bucketDataManager.natsClient.updateHealth(func() { bucketDataManager.natsClient.plugin = p })
 
 	p.logger.Info("NATS K/V data injection plugin reconfigured successfully")
 }

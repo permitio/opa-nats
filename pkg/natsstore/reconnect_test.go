@@ -2,6 +2,8 @@ package natsstore
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"maps"
 	"net"
 	"runtime"
@@ -14,6 +16,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/open-policy-agent/opa/v1/logging"
 	"github.com/open-policy-agent/opa/v1/plugins"
+	"github.com/open-policy-agent/opa/v1/rego"
 	"github.com/open-policy-agent/opa/v1/storage"
 	"github.com/open-policy-agent/opa/v1/storage/inmem"
 	"github.com/stretchr/testify/assert"
@@ -322,4 +325,135 @@ func TestSettingsWithoutEffectAreNamed(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStopDuringOutage(t *testing.T) {
+	srv := startJetStream(t)
+	openBucket(t, srv)
+	p := startPlugin(t, srv, nil)
+	stopServer(t, srv)
+	p.waitForState(t, plugins.StateErr)
+
+	start := time.Now()
+	p.plugin.Stop(t.Context())
+	assert.Less(t, time.Since(start), 3*time.Second, "Stop waited for a server that is gone")
+}
+
+func TestLongOutageOnlyFailsReadsFromServer(t *testing.T) {
+	srv := startJetStream(t)
+	_, kv := openBucket(t, srv)
+	putString(t, kv, "a.role", "reader")
+	putString(t, kv, "b.role", "editor")
+	p := startPlugin(t, srv, nil)
+	client := p.plugin.bucketDataManager.natsClient
+	bucket, err := client.getBucket()
+	require.NoError(t, err)
+	now, longAgo := time.Now(), time.Now().Add(-time.Hour)
+	client.downSince.Store(&now)
+	_, err = bucket.Get("a.role")
+	require.NoError(t, err, "a short outage may end before the request times out")
+	client.downSince.Store(nil)
+
+	stopServer(t, srv)
+	p.waitForState(t, plugins.StateErr)
+	client.downSince.Store(&longAgo)
+	query := func(tenant string) (rego.ResultSet, error) {
+		start := time.Now()
+		defer func() { assert.Less(t, time.Since(start), time.Second, "the query waited for NATS") }()
+		return rego.New(
+			rego.Query(`nats.kv.watch_bucket("`+tenant+`"); role := data.nats.kv.`+tenant+`.role`),
+			rego.Store(p.manager.Store), rego.StrictBuiltinErrors(true),
+		).Eval(t.Context())
+	}
+	result, err := query("a")
+	require.NoError(t, err)
+	require.Len(t, result, 1, "a watched tenant answers from OPA's store")
+	assert.Equal(t, "reader", result[0].Bindings["role"])
+	_, err = query("b")
+	require.ErrorContains(t, err, nats.ErrDisconnected.Error())
+	_, err = bucket.Get("a.role")
+	require.ErrorIs(t, err, nats.ErrDisconnected)
+}
+
+func TestRecreatedBucketReopensOneWatchAtATime(t *testing.T) {
+	srv := startJetStream(t)
+	js, kv := openBucket(t, srv)
+	p := startPlugin(t, srv, nil)
+	client := p.plugin.bucketDataManager.natsClient
+	waitForConsumers := func() {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			info, err := js.StreamInfo("KV_DATA")
+			return err == nil && info.State.Consumers == len(mounts)
+		}, 10*time.Second, 20*time.Millisecond, "want one consumer per watched tenant")
+	}
+	waitForConsumers()
+
+	// Take the turn that every watcher needs, then make the bucket look like a new one.
+	client.reopening <- struct{}{}
+	require.Eventually(t, func() bool {
+		client.stateMu.Lock()
+		defer client.stateMu.Unlock()
+		if client.bucketCreated.IsZero() {
+			return false
+		}
+		client.bucketCreated = client.bucketCreated.Add(-time.Hour)
+		return true
+	}, 10*time.Second, 10*time.Millisecond)
+	client.checkBucket()
+	p.waitForWatchesToEnd(t)
+	p.waitForState(t, plugins.StateErr)
+	waitForConsumers() // The old watches stay open until they are replaced.
+
+	<-client.reopening
+	p.waitForState(t, plugins.StateOK)
+	waitForConsumers()
+	for tenant := range mounts {
+		putString(t, kv, tenant+".role", "new")
+	}
+	for _, mount := range mounts {
+		p.waitForValue(t, mount+"/role", "new")
+	}
+}
+
+func TestMissingBucketIsLoggedOnce(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.ServerURL, cfg.Bucket = startJetStream(t).ClientURL(), "MISSING"
+	logger := &recordingLogger{}
+	manager, err := NewBucketDataManager(cfg, logger)
+	require.NoError(t, err)
+	require.NoError(t, manager.Start(t.Context()))
+	time.Sleep(retryWait + time.Second)
+	require.NoError(t, manager.Stop(t.Context()))
+	assert.Len(t, logger.atLevel(logging.Warn), 1)
+}
+
+func TestClientErrorsHideDetails(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.ServerURL = startJetStream(t).ClientURL()
+	logger := &recordingLogger{}
+	client, err := NewNATSClient(cfg, logger)
+	require.NoError(t, err)
+	t.Cleanup(client.conn.Close)
+
+	const private = "nats://fixture-user:fixture-password@127.0.0.1"
+	report := client.conn.Opts.AsyncErrorCB
+	report(client.conn, nil, fmt.Errorf("%w: %s", nats.ErrPermissionViolation, private))
+	report(client.conn, nil, errors.New(private))
+	assert.Equal(t, []string{"NATS client error: " + nats.ErrPermissionViolation.Error()}, logger.atLevel(logging.Warn))
+	assert.NotContains(t, strings.Join(logger.all(), "\n"), "fixture")
+}
+
+func TestReconfigureKeepsReportingStatus(t *testing.T) {
+	srv := startJetStream(t)
+	openBucket(t, srv)
+	p := startPlugin(t, srv, nil)
+	config := *p.plugin.config
+	p.plugin.Reconfigure(t.Context(), &config)
+	p.waitForState(t, plugins.StateOK)
+
+	broken := config
+	broken.ServerURL = "nats://127.0.0.1:invalid"
+	p.plugin.Reconfigure(t.Context(), &broken)
+	p.waitForState(t, plugins.StateErr)
 }

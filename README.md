@@ -117,11 +117,15 @@ plugins:
 | `root_tenant`            | unset   | Mount a trusted tenant at the root of `data` |
 | `max_bucket_watchers`    | `10`    | Limit watched tenants by least recent use    |
 | `domain`                 | unset   | Select a JetStream domain across a leaf node |
-| `max_reconnect_attempts` | `10`    | Limit NATS reconnect attempts                |
-| `reconnect_wait`         | `2s`    | Wait between attempts                        |
+| `reconnect_wait`         | `2s`    | Wait between attempts, which never stop      |
 
-The parser also accepts `ttl` and `refresh_interval`. The plugin applies JetStream
-watch events and does not use those settings as an expiration or polling schedule.
+The parser also accepts `ttl`, `refresh_interval` and `max_reconnect_attempts`. They
+have no effect, and the plugin logs a warning that names the ones you set.
+
+OPA needs NATS to start. If NATS goes away later, OPA keeps the last data it received.
+The plugin status is then `ERROR`, as it is while a tenant's watch has ended. Only
+`GET /health?plugins` shows it. Don't use that in a liveness probe, because OPA can't
+restart without NATS.
 
 For authentication, choose one method. The plugin checks `credentials` (a file path),
 then `user_jwt` with `user_nkey_seed`, then `token`, then `username` with `password`.

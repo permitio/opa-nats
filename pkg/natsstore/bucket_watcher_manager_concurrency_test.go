@@ -507,15 +507,17 @@ func TestStop_DrainsInflightCreates(t *testing.T) {
 	assert.Contains(t, err.Error(), "stopping")
 }
 
-func TestWatcherClosedUpdatesExit(t *testing.T) {
+func TestWatcherClosedUpdatesRetryUntilStop(t *testing.T) {
 	updates := make(chan nats.KeyValueEntry)
 	watcher := newRealBucketWatcher("closed", inmem.New(), &stubKeyWatcher{updates: updates})
+	watcher.natsClient = &NATSClient{}
+	watcher.natsClient.setConnected(false)
 	go watcher.watchLoop()
 	close(updates)
 	select {
 	case <-watcher.watcherLoopExited:
-	case <-time.After(2 * time.Second):
-		t.Fatal("watch loop kept reading a closed subscription")
+		t.Fatal("watch loop gave up on a closed subscription")
+	case <-time.After(100 * time.Millisecond):
 	}
 	// The bucket never materialized. Aborting its cleanup must not also commit.
 	require.NoError(t, watcher.Stop())

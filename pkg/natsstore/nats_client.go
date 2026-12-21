@@ -3,13 +3,20 @@ package natsstore
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/open-policy-agent/opa/v1/logging"
+)
+
+const (
+	failFastAfter = 20 * time.Second // How long an outage lasts before reads fail at once.
+	retryWait     = 5 * time.Second  // Pause between attempts to open a watch or find the bucket.
 )
 
 // NATSClient manages the connection to NATS and K/V operations.
@@ -24,7 +31,16 @@ type NATSClient struct {
 	bucket    nats.KeyValue // the single muxed bucket, lazily opened
 	logger    logging.Logger
 	mu        sync.RWMutex
-	connected bool
+	downSince atomic.Pointer[time.Time] // nil while connected
+	reopening chan struct{}             // holds the one watcher that may open a new watch
+
+	stateMu        sync.Mutex // Guards the fields below. Never held during a request.
+	connected      bool
+	endedWatches   int     // watches that ended and are not open again
+	problem        string  // what plugin was last told
+	plugin         *Plugin // nil until it has started and after it stops
+	bucketCreated  time.Time
+	bucketReplaced chan struct{} // closed when the bucket turns out to be a new one
 }
 
 // NewNATSClient creates a new NATS client with the given configuration.
@@ -32,6 +48,9 @@ func NewNATSClient(config *Config, logger logging.Logger) (*NATSClient, error) {
 	client := &NATSClient{
 		config: config,
 		logger: logger,
+
+		bucketReplaced: make(chan struct{}),
+		reopening:      make(chan struct{}, 1),
 	}
 
 	if err := client.connect(); err != nil {
@@ -45,23 +64,34 @@ func NewNATSClient(config *Config, logger logging.Logger) (*NATSClient, error) {
 func (nc *NATSClient) connect() error {
 	opts := []nats.Option{
 		nats.DisconnectErrHandler(func(_ *nats.Conn, _ error) {
-			nc.logger.Warn("NATS disconnected")
 			nc.setConnected(false)
 		}),
 		nats.ReconnectHandler(func(_ *nats.Conn) {
-			nc.logger.Info("NATS reconnected")
 			// Drop the cached bucket handle so the next getBucket re-opens it;
 			// the JetStream context/handle may have gone stale across the drop.
 			nc.mu.Lock()
 			nc.bucket = nil
 			nc.mu.Unlock()
 			nc.setConnected(true)
+			go nc.checkBucket()
 		}),
 		nats.ClosedHandler(func(_ *nats.Conn) {
 			nc.logger.Info("NATS connection closed")
 			nc.setConnected(false)
 		}),
-		nats.MaxReconnects(nc.config.MaxReconnectAttempts),
+		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+			// Log only fixed texts. Others may hold private data or repeat during an outage.
+			for _, known := range []error{nats.ErrSlowConsumer, nats.ErrPermissionViolation, nats.ErrStreamNotFound} {
+				if errors.Is(err, known) {
+					nc.logger.Warn("NATS client error: %v", known)
+				}
+			}
+		}),
+		// Never give up, and notice a silent link within 45 seconds.
+		nats.MaxReconnects(-1),
+		nats.IgnoreAuthErrorAbort(),
+		nats.PingInterval(15 * time.Second),
+		nats.MaxPingsOutstanding(2),
 		nats.ReconnectWait(time.Duration(nc.config.ReconnectWait)),
 	}
 
@@ -133,13 +163,84 @@ func (nc *NATSClient) keyToPath(key string) []string {
 
 // setConnected sets the connection status.
 func (nc *NATSClient) setConnected(connected bool) {
-	nc.mu.Lock()
-	defer nc.mu.Unlock()
-	nc.connected = connected
+	if now := time.Now(); connected {
+		nc.downSince.Store(nil)
+	} else {
+		nc.downSince.CompareAndSwap(nil, &now)
+	}
+	nc.updateHealth(func() { nc.connected = connected })
+}
+
+// down reports whether the connection has been lost for at least the given time.
+func (nc *NATSClient) down(atLeast time.Duration) bool {
+	since := nc.downSince.Load()
+	return since != nil && time.Since(*since) >= atLeast
+}
+
+// updateHealth applies change under stateMu, then logs and reports a new or solved problem.
+func (nc *NATSClient) updateHealth(change func()) {
+	nc.stateMu.Lock()
+	defer nc.stateMu.Unlock()
+	change()
+	problem := ""
+	if !nc.connected {
+		problem = "disconnected from NATS"
+	} else if nc.endedWatches > 0 {
+		problem = "the watch of at least one tenant has ended"
+	}
+	if nc.plugin == nil || problem == nc.problem {
+		return
+	}
+	nc.problem = problem
+	if problem == "" {
+		nc.logger.Info("OPA receives updates again")
+	} else {
+		nc.logger.Error("OPA keeps the last data it received: %s", problem)
+	}
+	nc.plugin.reportHealth(problem)
+}
+
+// checkBucket runs after each connect and finds out if the bucket was re-created.
+// nats.go resumes a watch after the last sequence it saw. A new bucket counts from
+// the start again, so that watch would skip its updates without an error.
+func (nc *NATSClient) checkBucket() {
+	for log := nc.logger.Warn; !nc.down(0); time.Sleep(retryWait) {
+		info, err := nc.js.StreamInfo("KV_" + nc.config.Bucket)
+		if err != nil {
+			log("Failed to check bucket %s, retrying: %v", nc.config.Bucket, err)
+			log = nc.logger.Debug // Warn once per outage.
+			continue
+		}
+		nc.stateMu.Lock()
+		defer nc.stateMu.Unlock()
+		if !nc.bucketCreated.IsZero() && !nc.bucketCreated.Equal(info.Created) {
+			close(nc.bucketReplaced)
+			nc.bucketReplaced = make(chan struct{})
+		}
+		nc.bucketCreated = info.Created
+		return
+	}
+}
+
+// failFastBucket stops a load that a long outage interrupted. Every key left would
+// otherwise wait for its own timeout, while the load holds a lock on OPA's store.
+type failFastBucket struct {
+	nats.KeyValue
+	client *NATSClient
+}
+
+func (b failFastBucket) Get(key string) (nats.KeyValueEntry, error) {
+	if b.client.down(failFastAfter) {
+		return nil, nats.ErrDisconnected
+	}
+	return b.KeyValue.Get(key)
 }
 
 // getBucket opens (once) and returns the single muxed bucket handle.
 func (nc *NATSClient) getBucket() (nats.KeyValue, error) {
+	if nc.down(failFastAfter) {
+		return nil, nats.ErrDisconnected
+	}
 	nc.mu.RLock()
 	cached := nc.bucket
 	nc.mu.RUnlock()
@@ -156,8 +257,8 @@ func (nc *NATSClient) getBucket() (nats.KeyValue, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to get K/V bucket %s: %w", nc.config.Bucket, err)
 	}
-	nc.bucket = kv
-	return kv, nil
+	nc.bucket = failFastBucket{KeyValue: kv, client: nc}
+	return nc.bucket, nil
 }
 
 // validateTenant rejects tenant ids that are unsafe as a single NATS subject

@@ -49,7 +49,7 @@ type Config struct {
 	// Empty preserves the default (domain-less) prefix.
 	Domain string `json:"domain,omitempty"`
 
-	// Cache settings
+	// TTL, RefreshInterval and MaxReconnectAttempts are accepted but have no effect.
 	TTL                  Duration `json:"ttl"`
 	RefreshInterval      Duration `json:"refresh_interval"`
 	MaxReconnectAttempts int      `json:"max_reconnect_attempts"`

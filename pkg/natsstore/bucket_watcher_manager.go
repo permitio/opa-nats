@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"time"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/nats-io/nats.go"
@@ -34,6 +35,8 @@ type BucketWatcher struct {
 	stopReq           chan struct{}
 	watcherLoopExited chan struct{}
 	isRoot            bool
+	bucket            nats.KeyValue
+	bucketReplaced    <-chan struct{} // see NATSClient, from before the watch was opened
 }
 
 // NewBucketWatcher creates a new bucket-specific watcher.
@@ -70,6 +73,8 @@ func (gw *BucketWatcher) Start() error {
 	if err != nil {
 		return fmt.Errorf("failed to get bucket: %w", err)
 	}
+	gw.bucket = kv
+	gw.natsClient.updateHealth(func() { gw.bucketReplaced = gw.natsClient.bucketReplaced })
 	if err := gw.dataTransformer.LoadBucketDataBulk(gw.ctx, gw.bucketName, gw.natsClient, gw.opaStore, gw.isRoot); err != nil {
 		return fmt.Errorf("failed to load data for tenant %s: %w", gw.bucketName, err)
 	}
@@ -140,9 +145,7 @@ func (gw *BucketWatcher) Stop() error {
 	<-gw.watcherLoopExited
 
 	if gw.watcher != nil {
-		if err := gw.watcher.Stop(); err != nil {
-			gw.logger.Error("Failed to stop watcher for bucket %s: %v", gw.bucketName, err)
-		}
+		gw.endWatch()
 	}
 	gw.started = false
 	gw.logger.Info("Stopped bucket watcher for: %s", gw.bucketName)
@@ -153,19 +156,87 @@ func (gw *BucketWatcher) Stop() error {
 	return nil
 }
 
+// endWatch unsubscribes and drains what was already delivered. nats.go blocks on a
+// full channel, so its goroutine would otherwise never finish.
+func (gw *BucketWatcher) endWatch() {
+	if err := gw.watcher.Stop(); err != nil { // Expected if it ended or the connection is closed.
+		gw.logger.Debug("Failed to stop watcher for bucket %s: %v", gw.bucketName, err)
+	}
+	go func(updates <-chan nats.KeyValueEntry) {
+		for open := true; open; {
+			_, open = <-updates
+		}
+	}(gw.watcher.Updates())
+}
+
+// rewatch replaces a watch that ended or whose bucket is a new one, until ctx is done.
+func (gw *BucketWatcher) rewatch(ctx context.Context) bool {
+	client := gw.natsClient
+	gw.logger.Warn("Watch for bucket %s ended, opening a new one", gw.bucketName)
+	client.updateHealth(func() {
+		client.endedWatches++
+		gw.bucketReplaced = client.bucketReplaced
+	})
+	defer client.updateHealth(func() { client.endedWatches-- })
+	for client.down(0) || !gw.reopen(ctx) {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(retryWait):
+		}
+	}
+	return true
+}
+
+// reopen opens a new watch, ends the old one and applies every current value and
+// delete marker. Other watchers wait, so that they don't all load at once. OPA keeps
+// keys that are only missing from the bucket, since nothing deleted them.
+func (gw *BucketWatcher) reopen(ctx context.Context) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case gw.natsClient.reopening <- struct{}{}:
+	}
+	defer func() { <-gw.natsClient.reopening }()
+	watcher, err := gw.bucket.Watch(gw.bucketName+".>", nats.Context(ctx))
+	if err != nil {
+		gw.logger.Debug("Failed to open a new watch for bucket %s: %v", gw.bucketName, err)
+		return false
+	}
+	gw.endWatch()
+	gw.watcher = watcher
+	for entry := range watcher.Updates() {
+		if entry == nil {
+			break
+		}
+		gw.handleKVUpdate(entry)
+	}
+	return true
+}
+
 // watchLoop handles incoming changes for this bucket.
 func (gw *BucketWatcher) watchLoop() {
 	defer func() {
 		close(gw.watcherLoopExited)
 		gw.logger.Debug("Watch loop ended for bucket: %s", gw.bucketName)
 	}()
+	// Stop also has to interrupt a request that opens a new watch.
+	ctx, cancel := context.WithCancel(gw.ctx)
+	go func(stopReq <-chan struct{}) {
+		<-stopReq
+		cancel()
+	}(gw.stopReq)
 
 	for {
 		select {
 		case <-gw.stopReq:
 			return
+		case <-gw.bucketReplaced:
+			if !gw.rewatch(ctx) {
+				return
+			}
 		case entry, ok := <-gw.watcher.Updates():
-			if !ok {
+			if !ok && !gw.rewatch(ctx) {
 				return
 			}
 			if entry == nil {
