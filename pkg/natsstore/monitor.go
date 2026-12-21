@@ -48,6 +48,14 @@ func (gdm *BucketDataManager) monitor(report func(*plugins.Status)) {
 			case !conn.IsConnected():
 				set(plugins.StateErr, "disconnected from NATS, data may be stale")
 			default:
+				if root := gdm.config.RootTenant; root != "" && !gdm.watcherManager.hasRootWatcher() {
+					set(plugins.StateErr, "root tenant not loaded")
+					if _, err := gdm.watcherManager.CreateRootWatcher(gdm.store); err != nil {
+						gdm.logger.Error("Failed to load root tenant, will retry: %v", err)
+						wait()
+						break
+					}
+				}
 				gen := client.staleGen.Load()
 				if gdm.watcherManager.stale(gen) {
 					set(plugins.StateErr, "reloading data from NATS, it may be stale")

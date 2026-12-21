@@ -78,6 +78,7 @@ func (dt *DataTransformer) applySnapshot(ctx context.Context, bucketName string,
 
 	keys := snapshot.keys
 	var removed, kept []string
+	missing := 0
 	for key := range previous {
 		if _, live := snapshot.values[key]; live {
 			continue
@@ -86,6 +87,9 @@ func (dt *DataTransformer) applySnapshot(ctx context.Context, bucketName string,
 			removed = append(removed, key)
 		} else {
 			kept = append(kept, key)
+			if snapshot.expected == nil || snapshot.expected[key] {
+				missing++
+			}
 		}
 	}
 
@@ -96,7 +100,7 @@ func (dt *DataTransformer) applySnapshot(ctx context.Context, bucketName string,
 	}
 	if len(keys) == 0 && len(removed) == 0 {
 		dt.logger.Debug("Tenant %s has no keys to load", bucketName)
-		reportKept(dt.logger, bucketName, len(kept))
+		reportKept(dt.logger, bucketName, missing)
 		return loaded, nil
 	}
 
@@ -108,10 +112,16 @@ func (dt *DataTransformer) applySnapshot(ctx context.Context, bucketName string,
 		return nil, fmt.Errorf("failed to create transaction: %w", err)
 	}
 
+	committed := false
+	defer func() {
+		if !committed {
+			opaStore.Abort(ctx, txn)
+		}
+	}()
+
 	// Removals go first, so they can't take a key written below with them.
 	for _, key := range removed {
 		if err := dt.writeKey(ctx, key, nil, opaStore, txn, isRoot); err != nil {
-			opaStore.Abort(ctx, txn)
 			return nil, fmt.Errorf("failed to remove key '%s': %w", key, err)
 		}
 	}
@@ -129,11 +139,12 @@ func (dt *DataTransformer) applySnapshot(ctx context.Context, bucketName string,
 		}
 		written++
 	}
+	committed = true
 	if err := opaStore.Commit(ctx, txn); err != nil {
 		return nil, fmt.Errorf("failed to commit transaction: %w", err)
 	}
 	dt.logger.Info("Loaded %d of %d keys and removed %d for bucket %s", written, len(keys), len(removed), bucketName)
-	reportKept(dt.logger, bucketName, len(kept))
+	reportKept(dt.logger, bucketName, missing)
 	return loaded, nil
 }
 

@@ -69,7 +69,7 @@ services:
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `server_url` | string | `"nats://localhost:4222"` | NATS server URL |
+| `server_url` | string | **(required)** | NATS server URL |
 | `bucket` | string | **(required)** | The single muxed K/V bucket name (keys `<tenant>.<key>`). Mandatory — no default; must match the producer's bucket. |
 | `ttl` | duration | | No effect. Still accepted for existing configs |
 | `refresh_interval` | duration | | No effect. Still accepted for existing configs |
@@ -124,16 +124,14 @@ The plugin provides custom Rego built-in functions for interacting with NATS K/V
 
 ### `nats.kv.watch_bucket(tenant_id)`
 
-Watches a single tenant's slice of the muxed bucket and returns its data. Watchers
-are managed with LRU caching (one ordered consumer per watched tenant).
+Loads a single tenant's slice of the muxed bucket and watches it. Watchers are
+managed with LRU caching (one ordered consumer per watched tenant). It returns
+`true` if the tenant was already watched and `false` if this call started the
+watch. Read the data from `data.nats.kv.<tenant_id>`.
 
 ```rego
-# Watch one tenant
-group_data := nats.kv.watch_bucket("550e8400-e29b-41d4-a716-446655440000")
-
-# Access nested data
-members := group_data.members
-permissions := group_data.permissions
+watched := nats.kv.watch_bucket("550e8400-e29b-41d4-a716-446655440000")
+members := data.nats.kv["550e8400-e29b-41d4-a716-446655440000"].members
 ```
 
 ### `nats.kv.get_data(tenant_id, key)`
@@ -223,7 +221,7 @@ See [`examples/opa-nats/docker-compose.yaml`](examples/opa-nats/docker-compose.y
 2. **Simple Cache**: Creates an LRU cache backed by NATS K/V (not a full store implementation)
 3. **Path-Based Routing**: Only specific paths (schemas, resource_types, etc.) use the NATS cache
 4. **Auto-Updates**: Watches for K/V changes and automatically updates the cache
-6. **Transparent Operation**: All other OPA functionality (policies, etc.) works normally through the embedded store
+5. **Transparent Operation**: All other OPA functionality (policies, etc.) works normally through the embedded store
 
 ## Store Architecture
 
@@ -262,12 +260,6 @@ The plugin uses a **Composite Store** pattern that properly overrides the OPA ru
 - On a cache miss, data is fetched from NATS and stored in the LRU cache.
 - All writes go to NATS and update the cache.
 - The rest of OPA's data (policies, etc.) uses the original store.
-
-### Handled Paths
-
-There are no hardcoded default handled paths. The set of paths routed to NATS K/V is determined entirely by the `handled_paths_regex` configuration option. If `handled_paths_regex` is empty or not set, no paths will be routed to NATS K/V.
-
-All other paths (policies, etc.) continue using the original OPA store.
 
 ## Path Mapping
 
@@ -313,8 +305,9 @@ accounts: {
         #  - The bucket name must stay in lockstep with the plugin's `bucket`
         #    config: if you change `bucket`, change `$KV.<bucket>.>` here too, or
         #    the watch is silently denied.
-        subscribe: ["$JS.API.>", "$KV.POLICY_DATA.>"]
-        publish: ["$JS.API.>", "$KV.POLICY_DATA.>"]
+        subscribe: ["_INBOX.>", "$JS.API.>", "$KV.POLICY_DATA.>"]
+        # $JS.FC.> answers flow control. Without it, large tenants fail to load.
+        publish: ["$JS.API.>", "$JS.FC.>", "$KV.POLICY_DATA.>"]
       }}
     ]
   }
@@ -388,14 +381,7 @@ and `path` is the OPA path the update was written to — query it (e.g.
 `data.nats.kv.b1.users`) to verify the result. Entry values are never logged, at
 any level.
 
-Enable debug logging to see detailed operation:
-
-```yaml
-plugins:
-  nats:
-    # ... other config
-    log_level: debug
-```
+Run OPA with `--log-level debug` to see detailed operation.
 
 ## License
 

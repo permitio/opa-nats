@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/open-policy-agent/opa/v1/ast"
 	"github.com/open-policy-agent/opa/v1/logging"
 	"github.com/open-policy-agent/opa/v1/plugins"
+	"github.com/open-policy-agent/opa/v1/rego"
 	"github.com/open-policy-agent/opa/v1/storage"
 	"github.com/open-policy-agent/opa/v1/storage/inmem"
 	"github.com/stretchr/testify/assert"
@@ -738,4 +740,145 @@ func TestApplySnapshot_RemovesByMarkerAndTracksKeptKeys(t *testing.T) {
 	value, err := storage.ReadOne(context.Background(), store, storage.MustParsePath("/nats/kv/t1"))
 	require.NoError(t, err)
 	assert.Equal(t, map[string]any{"b": "old"}, value)
+}
+
+// A key written while a tenant is read moves to the back of the queue, so the
+// read can't count on the number of messages announced when it started.
+func TestSnapshot_IsCompleteWhileKeysAreWritten(t *testing.T) {
+	e := newEnv(t)
+	const n = 500
+	for i := range n {
+		e.put(t, fmt.Sprintf("t1.key%d", i), `"v"`)
+	}
+	e.start(t, nil)
+	client := e.plugin.bucketDataManager.natsClient
+
+	stop := make(chan struct{})
+	var writers sync.WaitGroup
+	for w := range 4 {
+		writers.Add(1)
+		go func() {
+			defer writers.Done()
+			for i := w; ; i += 7 {
+				select {
+				case <-stop:
+					return
+				default:
+					_, _ = e.kv.PutString(fmt.Sprintf("t1.key%d", i%n), `"w"`)
+				}
+			}
+		}()
+	}
+	defer func() {
+		close(stop)
+		writers.Wait()
+	}()
+
+	complete := 0
+	for range 40 {
+		snapshot, err := client.snapshot(context.Background(), "t1")
+		if err != nil {
+			continue
+		}
+		stopWatcher(snapshot.watcher)
+		require.Len(t, snapshot.keys, n, "a read that succeeds has every key")
+		complete++
+	}
+	assert.Positive(t, complete)
+}
+
+// A delete that arrives while the root tenant is being loaded must be applied.
+func TestEnsureBucketLoaded_ReadsTheRootTenantOnce(t *testing.T) {
+	e := newEnv(t)
+	e.put(t, "root.a", `"old"`)
+	e.start(t, map[string]any{"root_tenant": "root"})
+
+	var loads int
+	for _, line := range e.logger.atLevel(logging.Info) {
+		if strings.HasPrefix(line, "Loaded ") {
+			loads++
+		}
+	}
+	assert.Equal(t, 1, loads)
+}
+
+func TestReconfigure_FailureKeepsTheOldConfiguration(t *testing.T) {
+	e := newEnv(t)
+	e.put(t, "t1.a", `"old"`)
+	e.start(t, nil)
+	e.watch(t, "t1")
+
+	config := DefaultConfig()
+	config.ServerURL = "nats://127.0.0.1:1"
+	config.Bucket = e.bucket
+	e.plugin.Reconfigure(context.Background(), config)
+
+	assert.Equal(t, plugins.StateOK, e.state())
+	e.assertValues(t, "/nats/kv/t1", map[string]string{"a": "old"})
+	e.put(t, "t1.a", `"new"`)
+	e.waitValue(t, "/nats/kv/t1/a", "new")
+}
+
+// Keys deleted between the old root watcher and the new one are removed.
+func TestReconfigure_AppliesDeletesToTheRootTenant(t *testing.T) {
+	e := newEnv(t)
+	e.put(t, "root.a", `"old"`)
+	e.start(t, map[string]any{"root_tenant": "root"})
+	config, err := NewPluginFactory().Validate(e.manager, e.config(t, map[string]any{"root_tenant": "root"}))
+	require.NoError(t, err)
+
+	// Without the old watch, only the new load can see the delete.
+	root := e.plugin.bucketDataManager.watcherManager.rootWatcher
+	root.mu.Lock()
+	require.NoError(t, root.watcher.Stop())
+	root.mu.Unlock()
+	require.NoError(t, e.kv.Delete("root.a"))
+	e.plugin.Reconfigure(context.Background(), config)
+
+	require.Eventually(t, func() bool {
+		_, ok := e.read("/a")
+		return !ok
+	}, 15*time.Second, 10*time.Millisecond)
+}
+
+func TestStop_IsPromptDuringOutage(t *testing.T) {
+	e := newEnv(t)
+	e.start(t, nil)
+	for _, tenant := range []string{"t1", "t2", "t3"} {
+		e.put(t, tenant+".a", `"v"`)
+		e.watch(t, tenant)
+	}
+	e.proxy.setDown(true)
+	e.waitState(t, plugins.StateErr)
+
+	start := time.Now()
+	e.plugin.Stop(context.Background())
+	assert.Less(t, time.Since(start), 3*time.Second)
+}
+
+func TestBuiltin_LogsAFailedLoad(t *testing.T) {
+	e := newEnv(t)
+	e.start(t, nil)
+	require.NoError(t, e.js.DeleteKeyValue(e.bucket))
+
+	_, err := e.plugin.factory.watchBucketBuiltin(
+		rego.BuiltinContext{Context: context.Background()}, ast.StringTerm("t1"))
+
+	require.Error(t, err)
+	assert.NotEmpty(t, e.logger.atLevel(logging.Error))
+}
+
+// A key the old watch applied while the reload was reading is not "missing".
+func TestApplySnapshot_DoesNotReportKeysAddedDuringTheRead(t *testing.T) {
+	logger := &recordingLogger{}
+	transformer, err := NewDataTransformer(logger)
+	require.NoError(t, err)
+	snapshot := &tenantSnapshot{values: map[string][]byte{}, expected: map[string]bool{}}
+
+	loaded, err := transformer.applySnapshot(context.Background(), "t1", snapshot, inmem.New(), false,
+		map[string]bool{"t1.new": true})
+
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{"t1.new": true}, loaded)
+	assert.Empty(t, logger.atLevel(logging.Error))
 }

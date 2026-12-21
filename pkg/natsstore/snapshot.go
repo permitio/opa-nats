@@ -3,13 +3,14 @@ package natsstore
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go"
 )
 
-// stallAfter is a little under the client's default request timeout, after
-// which a watch that has received nothing reports its initial values as done.
+// stallAfter is how long a read waits for the next key still to come, once the
+// client has reported the initial values as done.
 const stallAfter = 4 * time.Second
 
 // tenantSnapshot is a tenant's content at the time it was read, and the watch
@@ -19,6 +20,9 @@ type tenantSnapshot struct {
 	keys    []string          // live keys, full muxed form ("<tenant>.<rest>")
 	values  map[string][]byte // their values
 	deleted map[string]bool   // keys that have a delete or purge marker
+	// expected, on a reload, is the keys applied before the read began: only
+	// those are worth reporting as missing. nil means all of previous.
+	expected map[string]bool
 }
 
 // snapshot reads one tenant's slice of the bucket ("<tenant>.*") through a
@@ -45,13 +49,20 @@ func (nc *NATSClient) snapshot(ctx context.Context, tenant string) (*tenantSnaps
 	if err != nil {
 		return nil, fmt.Errorf("failed to watch tenant %s: %w", tenant, err)
 	}
-	started := time.Now()
+	// The keys the stream holds now. The read is complete once the watch has
+	// delivered each of them: counting messages isn't enough, because a key
+	// written during the read moves to the back of the queue.
+	missing, err := nc.tenantSubjects(tenant)
+	if err != nil {
+		_ = stopWatcher(watcher)
+		return nil, fmt.Errorf("failed to list keys for tenant %s: %w", tenant, err)
+	}
 
 	values := map[string][]byte{}
 	deleted := map[string]bool{}
 	var order []string
-	var received, firstPending, lastPending uint64
-	for done := false; !done; {
+	var idle <-chan time.Time // armed once the client reports initial values done
+	for marked, done := false, false; !done; {
 		select {
 		case entry, ok := <-watcher.Updates():
 			switch {
@@ -59,14 +70,10 @@ func (nc *NATSClient) snapshot(ctx context.Context, tenant string) (*tenantSnaps
 				err = fmt.Errorf("watch for tenant %s closed before initial values completed", tenant)
 				done = true
 			case entry == nil: // initial values delivered
-				done = true
+				marked = true
 			default:
-				received++
-				if received == 1 {
-					firstPending = entry.Delta()
-				}
-				lastPending = entry.Delta()
 				key := entry.Key()
+				delete(missing, key)
 				_, seen := values[key]
 				if !seen && !deleted[key] {
 					order = append(order, key)
@@ -79,20 +86,21 @@ func (nc *NATSClient) snapshot(ctx context.Context, tenant string) (*tenantSnaps
 					delete(values, key)
 				}
 			}
+			if marked {
+				done = done || len(missing) == 0
+				idle = time.After(stallAfter)
+			}
+		case <-idle:
+			done = true
 		case <-ctx.Done():
 			err = ctx.Err()
 			done = true
 		}
 	}
 
-	// The client also sends the "done" marker when nothing arrives for a while,
-	// so check that everything it announced really came.
-	complete := lastPending == 0 || received > firstPending
-	if received == 0 {
-		complete = time.Since(started) < stallAfter
-	}
-	if err == nil && (!complete || gen != nc.staleGen.Load() || !nc.connection().IsConnected()) {
-		err = fmt.Errorf("incomplete read of tenant %s", tenant)
+	if err == nil && (len(missing) > 0 || gen != nc.staleGen.Load() || !nc.connection().IsConnected()) {
+		err = fmt.Errorf("incomplete read of tenant %s, %d keys not delivered "+
+			"(large tenants need publish permission on $JS.FC.>)", tenant, len(missing))
 	}
 	if err != nil {
 		_ = stopWatcher(watcher)
@@ -106,6 +114,27 @@ func (nc *NATSClient) snapshot(ctx context.Context, tenant string) (*tenantSnaps
 		}
 	}
 	return snapshot, nil
+}
+
+// tenantSubjects returns the tenant's keys that have a message in the stream,
+// delete and purge markers included.
+func (nc *NATSClient) tenantSubjects(tenant string) (map[string]bool, error) {
+	nc.mu.RLock()
+	js := nc.js
+	nc.mu.RUnlock()
+	// "*" stands for the bucket name, which differs on a mirrored bucket.
+	info, err := js.StreamInfo("KV_"+nc.config.Bucket,
+		&nats.StreamInfoRequest{SubjectsFilter: "$KV.*." + tenant + ".>"})
+	if err != nil {
+		return nil, err
+	}
+	keys := make(map[string]bool, len(info.State.Subjects))
+	for subject := range info.State.Subjects {
+		if parts := strings.SplitN(subject, ".", 3); len(parts) == 3 {
+			keys[parts[2]] = true
+		}
+	}
+	return keys, nil
 }
 
 // stopWatcher stops a watch and drains it: its delivery goroutine blocks on a

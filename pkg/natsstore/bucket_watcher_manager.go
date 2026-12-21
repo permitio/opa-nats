@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,6 +39,7 @@ type BucketWatcher struct {
 	watcherLoopExited chan struct{}
 	isRoot            bool
 	keys              map[string]bool // keys of this tenant applied to the store
+	keysMu            sync.Mutex      // for keys, between the watch loop and a reload
 	broken            atomic.Bool     // the watch is gone and has to be redone
 	syncedGen         atomic.Uint64   // NATSClient.staleGen at the last full load
 }
@@ -128,11 +130,17 @@ func (gw *BucketWatcher) resync(ctx context.Context, gen uint64) error {
 		return nil
 	}
 
+	gw.keysMu.Lock()
+	expected := maps.Clone(gw.keys)
+	gw.keysMu.Unlock()
+
 	// Read while the old watch still delivers.
 	snapshot, err := gw.natsClient.snapshot(ctx, gw.bucketName)
 	if err != nil {
 		return fmt.Errorf("failed to read tenant %s: %w", gw.bucketName, err)
 	}
+
+	snapshot.expected = expected
 
 	close(gw.stopReq)
 	<-gw.watcherLoopExited
@@ -198,7 +206,7 @@ func (gw *BucketWatcher) Stop() error {
 
 	if gw.watcher != nil {
 		if err := stopWatcher(gw.watcher); err != nil {
-			gw.logger.Error("Failed to stop watcher for bucket %s: %v", gw.bucketName, err)
+			gw.logger.Debug("Failed to stop watcher for bucket %s: %v", gw.bucketName, err)
 		}
 	}
 	gw.started = false
@@ -315,6 +323,8 @@ func (gw *BucketWatcher) handleKVUpdate(entry nats.KeyValueEntry) {
 		return
 	}
 
+	gw.keysMu.Lock()
+	defer gw.keysMu.Unlock()
 	if gw.keys == nil {
 		gw.keys = map[string]bool{}
 	}
@@ -362,6 +372,8 @@ type BucketWatcherManager struct {
 	// rather than mutating it), so no synchronization needed.
 	newWatcher func(bucketName string, opaStore storage.Store) (*BucketWatcher, error)
 	rootBucket string
+	// rootKeys are the root tenant keys a replaced manager left in the store.
+	rootKeys map[string]bool
 }
 
 // NewBucketWatcherManager creates a new bucket watcher manager.
@@ -443,6 +455,7 @@ func (gwm *BucketWatcherManager) CreateRootWatcher(opaStore storage.Store) (*Buc
 	if err != nil {
 		return nil, fmt.Errorf("failed to create root bucket watcher: %w", err)
 	}
+	watcher.keys = gwm.rootKeys
 	if err := watcher.Start(); err != nil {
 		return nil, fmt.Errorf("failed to start bucket watcher for %s: %w", gwm.rootBucket, err)
 	}
@@ -452,6 +465,12 @@ func (gwm *BucketWatcherManager) CreateRootWatcher(opaStore storage.Store) (*Buc
 	gwm.mu.Unlock()
 	gwm.wakeMonitor()
 	return watcher, nil
+}
+
+func (gwm *BucketWatcherManager) hasRootWatcher() bool {
+	gwm.mu.RLock()
+	defer gwm.mu.RUnlock()
+	return gwm.rootWatcher != nil
 }
 
 // wakeMonitor makes the monitor look again: a watcher added now may have been

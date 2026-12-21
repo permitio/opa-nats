@@ -69,6 +69,8 @@ func (f *PluginFactory) watchBucketBuiltin(bctx rego.BuiltinContext, inputTerm *
 		// a deployment misconfiguration. Returning false would silently evaluate
 		// policy against missing data; this is consistent with get_data, which
 		// also returns the error.
+		// OPA drops builtin errors unless strict, so log it too.
+		f.logger.Error("Failed to load bucket %s: %v", bucketName, err)
 		return nil, fmt.Errorf("failed to load bucket data: %w", err)
 	}
 
@@ -120,6 +122,7 @@ func (f *PluginFactory) getDataBuiltin(bctx rego.BuiltinContext, bucketTerm *ast
 
 	bucketGjson, err := f.loadTenantAsGJSON(bctx.Context, bucketName)
 	if err != nil {
+		f.logger.Error("Failed to load bucket %s: %v", bucketName, err)
 		return nil, fmt.Errorf("failed to load bucket data: %w", err)
 	}
 
@@ -405,6 +408,7 @@ func (p *Plugin) Start(ctx context.Context) error {
 		}
 	}
 
+	p.bucketDataManager.store = p.manager.Store
 	p.bucketDataManager.monitor(p.reportStatus)
 
 	p.logger.Info("NATS plugin started successfully")
@@ -418,7 +422,6 @@ func (p *Plugin) Stop(ctx context.Context) {
 	if err := p.bucketDataManager.Stop(ctx); err != nil {
 		p.logger.Error("Error stopping bucket data manager: %v", err)
 	}
-	p.bucketDataManager.natsClient.Close()
 
 	p.logger.Info("NATS plugin stopped")
 }
@@ -437,39 +440,38 @@ func (p *Plugin) Reconfigure(ctx context.Context, config any) {
 		return
 	}
 
-	// Stop the current manager
+	// The new manager connects before the old one stops, so that a
+	// configuration that can't be used leaves the old one running.
+	bucketDataManager, err := NewBucketDataManager(newConfig, p.logger)
+	if err != nil {
+		p.logger.Error("Failed to create new bucket data manager, keeping the old configuration: %v", err)
+		return
+	}
+	if err := bucketDataManager.Start(ctx); err != nil {
+		p.logger.Error("Failed to start new bucket data manager, keeping the old configuration: %v", err)
+		bucketDataManager.natsClient.Close()
+		return
+	}
+
+	// The root tenant's data stays in the store, so the new manager has to know
+	// which keys it holds to apply their deletes.
+	old := p.bucketDataManager.watcherManager
+	old.mu.RLock()
+	root := old.rootWatcher
+	old.mu.RUnlock()
+
 	if err := p.bucketDataManager.Stop(ctx); err != nil {
 		p.logger.Error("Error stopping bucket data manager during reconfiguration: %v", err)
 	}
+	if root != nil && root.bucketName == newConfig.RootTenant {
+		bucketDataManager.watcherManager.rootKeys = root.keys // its watch loop has stopped
+	}
 
-	// Update configuration
 	p.config = newConfig
-
-	// Create new bucket data manager with updated config
-	bucketDataManager, err := NewBucketDataManager(newConfig, p.logger)
-	if err != nil {
-		p.logger.Error("Failed to create new bucket data manager during reconfiguration: %v", err)
-		p.reportStatus(&plugins.Status{State: plugins.StateErr, Message: "reconfiguration failed"})
-		return
-	}
-
-	if err := bucketDataManager.Start(ctx); err != nil {
-		p.logger.Error("Failed to start new bucket data manager during reconfiguration: %v", err)
-		return
-	}
-
-	p.bucketDataManager.natsClient.Close()
+	bucketDataManager.store = p.manager.Store
 	p.bucketDataManager = bucketDataManager
-
-	// As in Start: the new manager has no root watcher yet.
-	if newConfig.RootTenant != "" {
-		if err := bucketDataManager.EnsureBucketLoaded(ctx, newConfig.RootTenant, p.manager.Store, true); err != nil {
-			p.logger.Error("Failed to load root tenant during reconfiguration: %v", err)
-			p.reportStatus(&plugins.Status{State: plugins.StateErr, Message: "reconfiguration failed"})
-			return
-		}
-	}
-	p.bucketDataManager.monitor(p.reportStatus)
+	// The monitor loads the root tenant, retrying until it succeeds.
+	bucketDataManager.monitor(p.reportStatus)
 
 	p.logger.Info("NATS K/V data injection plugin reconfigured successfully")
 }

@@ -17,6 +17,7 @@ type BucketDataManager struct {
 	config          *Config
 	started         bool
 	stopMonitor     func() // set once monitor runs
+	store           storage.Store
 }
 
 // NewBucketDataManager creates a new bucket data manager
@@ -70,12 +71,14 @@ func (gdm *BucketDataManager) Stop(_ context.Context) error {
 	if gdm.stopMonitor != nil {
 		gdm.stopMonitor()
 	}
+	// Before the watchers: stopping a watch on an open connection that is down
+	// waits for a request to time out, once per tenant.
+	gdm.natsClient.Close()
 
 	if err := gdm.watcherManager.Stop(); err != nil {
 		gdm.logger.Error("Error stopping bucket watcher manager: %v", err)
 	}
 
-	// The NATS connection is closed by the plugin, which knows when it is done with it.
 	gdm.started = false
 	gdm.logger.Info("Bucket data manager stopped")
 	return nil
@@ -92,11 +95,8 @@ func (gdm *BucketDataManager) EnsureBucketLoaded(ctx context.Context, bucketName
 		return nil
 	}
 
-	// Load bucket data from NATS into OPA store synchronously
-	if err := gdm.dataTransformer.LoadBucketDataBulk(ctx, bucketName, gdm.natsClient, opaStore, isRoot); err != nil {
-		return fmt.Errorf("failed to load bucket data for %s: %w", bucketName, err)
-	}
-
+	// The watcher loads the data and keeps the watch it read it with, so no
+	// change can fall between the two.
 	if isRoot {
 		if _, err := gdm.watcherManager.CreateRootWatcher(opaStore); err != nil {
 			return fmt.Errorf("failed to create root watcher: %w", err)
