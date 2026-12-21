@@ -95,8 +95,11 @@ OPA keeps answering from the data it already holds. Tenants that aren't loaded
 yet can't be loaded: after 20 seconds of disconnection, new calls for them fail
 at once.
 
-After reconnecting, every watched tenant is reloaded, so keys deleted or purged
-in the meantime are removed from the store too.
+After reconnecting, every watched tenant is reloaded. A key is removed only if
+NATS holds its delete or purge marker. A key that is missing without one (an
+emptied or re-created bucket, a marker that was compacted away, an age limit)
+keeps its last value in the store, and the plugin logs how many were kept. It
+is dropped when OPA restarts, or the tenant is evicted and loaded again.
 
 The plugin reports its status to OPA as `OK`, or as `ERROR` from the disconnect
 until the reload has finished. It shows up in:

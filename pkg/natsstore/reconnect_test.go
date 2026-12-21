@@ -304,9 +304,11 @@ func TestReconnect_ReloadsChangesMadeDuringOutage(t *testing.T) {
 	e.proxy.setDown(true)
 	e.waitState(t, plugins.StateErr)
 	for _, tenant := range []string{"root", "t1"} {
-		// Compact first: it leaves no trace of the delete for a watch to replay.
+		// Compacting leaves no trace of this delete, so the key is kept.
 		require.NoError(t, e.kv.Delete(tenant+".compacted"))
-		require.NoError(t, e.kv.PurgeDeletes(nats.DeleteMarkersOlderThan(-1)))
+	}
+	require.NoError(t, e.kv.PurgeDeletes(nats.DeleteMarkersOlderThan(-1)))
+	for _, tenant := range []string{"root", "t1"} {
 		e.put(t, tenant+".changed", `"new"`)
 		e.put(t, tenant+".added", `"new"`)
 		require.NoError(t, e.kv.Delete(tenant+".deleted"))
@@ -326,7 +328,9 @@ func TestReconnect_ReloadsChangesMadeDuringOutage(t *testing.T) {
 			value, _ := e.read(prefix + "/" + key)
 			assert.Equal(t, "new", value, "%s/%s", prefix, key)
 		}
-		for _, key := range []string{"deleted", "purged", "compacted"} {
+		kept, _ := e.read(prefix + "/compacted")
+		assert.Equal(t, "old", kept, "%s/compacted", prefix)
+		for _, key := range []string{"deleted", "purged"} {
 			_, ok := e.read(prefix + "/" + key)
 			assert.False(t, ok, "%s/%s should be gone", prefix, key)
 		}
@@ -378,8 +382,8 @@ func TestReconnect_FailedReloadKeepsDataAndStatus(t *testing.T) {
 	e.put(t, "t1.b", `"new"`)
 	e.waitState(t, plugins.StateOK)
 	e.waitValue(t, "/nats/kv/t1/b", "new")
-	_, ok := e.read("/nats/kv/t1/a")
-	assert.False(t, ok)
+	value, _ = e.read("/nats/kv/t1/a")
+	assert.Equal(t, "old", value)
 }
 
 func TestReconnect_SurvivesRepeatedAuthErrors(t *testing.T) {
@@ -509,26 +513,7 @@ func TestReconnect_ReloadsKeysThatGetRefuses(t *testing.T) {
 	e.waitState(t, plugins.StateOK)
 	e.waitValue(t, "/nats/kv/t1/other", "new")
 	e.waitValue(t, "/nats/kv/t1/user:1", "old")
-	_, ok := e.read("/nats/kv/t1/gone:1")
-	assert.False(t, ok)
-}
-
-// A removal that can't be confirmed must leave the data as it was.
-func TestApplySnapshot_KeepsDataWhenRemovalCannotBeConfirmed(t *testing.T) {
-	e := newEnv(t)
-	e.put(t, "t1.a", `"old"`)
-	e.start(t, nil)
-	w := e.watch(t, "t1")
-	client := e.plugin.bucketDataManager.natsClient
-	require.NoError(t, e.js.DeleteKeyValue(e.bucket))
-
-	empty := &tenantSnapshot{values: map[string][]byte{}}
-	_, err := w.dataTransformer.applySnapshot(context.Background(), "t1", empty, client,
-		e.manager.Store, false, map[string]bool{"t1.a": true})
-
-	require.Error(t, err)
-	value, _ := e.read("/nats/kv/t1/a")
-	assert.Equal(t, "old", value)
+	e.waitValue(t, "/nats/kv/t1/gone:1", "old")
 }
 
 func TestReconnect_DetectsSilentLink(t *testing.T) {
@@ -599,4 +584,158 @@ func TestValidate_WarnsOnceAboutUnusedSettings(t *testing.T) {
 	}
 	require.Len(t, warnings, 1)
 	assert.Contains(t, warnings[0], "ttl, refresh_interval, max_reconnect_attempts")
+}
+
+// duringOutage loads keys for a tenant, changes the bucket while the plugin is
+// disconnected, and returns once the plugin reports OK again. It runs for a
+// normal tenant and for the root tenant.
+func duringOutage(t *testing.T, change func(t *testing.T, e *env, tenant string), check func(t *testing.T, e *env, tenant, path string)) {
+	t.Helper()
+	for name, root := range map[string]bool{"tenant": false, "root tenant": true} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			for _, key := range []string{"a", "b", "c"} {
+				e.put(t, "t1."+key, `"old"`)
+			}
+			path := "/nats/kv/t1"
+			if root {
+				path = ""
+				e.start(t, map[string]any{"root_tenant": "t1"})
+			} else {
+				e.start(t, nil)
+				e.watch(t, "t1")
+			}
+
+			e.proxy.setDown(true)
+			e.waitState(t, plugins.StateErr)
+			change(t, e, "t1")
+			e.proxy.setDown(false)
+			e.waitState(t, plugins.StateOK)
+
+			check(t, e, "t1", path)
+		})
+	}
+}
+
+func (e *env) assertValues(t *testing.T, path string, want map[string]string) {
+	t.Helper()
+	for key, value := range want {
+		got, _ := e.read(path + "/" + key)
+		assert.Equal(t, value, got, "%s/%s", path, key)
+	}
+}
+
+// keptLines returns the ERROR lines about keys kept without a delete marker.
+func (e *env) keptLines() []string {
+	var lines []string
+	for _, line := range e.logger.atLevel(logging.Error) {
+		if strings.HasPrefix(line, "Kept ") {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+func (e *env) recreateBucket(t *testing.T) {
+	t.Helper()
+	require.NoError(t, e.js.DeleteKeyValue(e.bucket))
+	var err error
+	e.kv, err = e.js.CreateKeyValue(&nats.KeyValueConfig{Bucket: e.bucket})
+	require.NoError(t, err)
+}
+
+func TestReload_KeepsDataWhenBucketIsEmptied(t *testing.T) {
+	duringOutage(t,
+		func(t *testing.T, e *env, _ string) {
+			require.NoError(t, e.js.PurgeStream("KV_"+e.bucket))
+		},
+		func(t *testing.T, e *env, _, path string) {
+			e.assertValues(t, path, map[string]string{"a": "old", "b": "old", "c": "old"})
+			assert.Equal(t, []string{
+				"Kept 3 keys of bucket t1 that are missing from NATS without a delete marker",
+			}, e.keptLines())
+		})
+}
+
+func TestReload_KeepsMissingKeysOfARecreatedBucketUntilTheyReturn(t *testing.T) {
+	duringOutage(t,
+		func(t *testing.T, e *env, tenant string) {
+			e.recreateBucket(t)
+			e.put(t, tenant+".a", `"new"`)
+		},
+		func(t *testing.T, e *env, tenant, path string) {
+			e.assertValues(t, path, map[string]string{"a": "new", "b": "old", "c": "old"})
+			require.Len(t, e.keptLines(), 1)
+			assert.Contains(t, e.keptLines()[0], "Kept 2 keys")
+
+			e.put(t, tenant+".b", `"refilled"`)
+			e.put(t, tenant+".c", `"refilled"`)
+			e.waitValue(t, path+"/b", "refilled")
+			e.waitValue(t, path+"/c", "refilled")
+
+			// Once back, they are removed by a delete like any other key.
+			require.NoError(t, e.kv.Delete(tenant+".b"))
+			require.Eventually(t, func() bool {
+				_, ok := e.read(path + "/b")
+				return !ok
+			}, 15*time.Second, 10*time.Millisecond)
+		})
+}
+
+func TestReload_RemovesOnlyKeysWithADeleteMarker(t *testing.T) {
+	duringOutage(t,
+		func(t *testing.T, e *env, tenant string) {
+			require.NoError(t, e.kv.Delete(tenant+".a"))
+			require.NoError(t, e.js.PurgeStream("KV_"+e.bucket,
+				&nats.StreamPurgeRequest{Subject: "$KV." + e.bucket + "." + tenant + ".b"}))
+		},
+		func(t *testing.T, e *env, _, path string) {
+			_, ok := e.read(path + "/a")
+			assert.False(t, ok, "%s/a should be gone", path)
+			e.assertValues(t, path, map[string]string{"b": "old", "c": "old"})
+		})
+}
+
+// A key kept by one reload is still tracked by the next, which removes it once
+// there is a marker for it.
+func TestReload_KeptKeyIsRemovedByALaterMarker(t *testing.T) {
+	e := newEnv(t)
+	e.put(t, "t1.a", `"old"`)
+	e.start(t, nil)
+	e.watch(t, "t1")
+
+	outage := func(change func()) {
+		e.proxy.setDown(true)
+		e.waitState(t, plugins.StateErr)
+		change()
+		e.proxy.setDown(false)
+		e.waitState(t, plugins.StateOK)
+	}
+	outage(func() { require.NoError(t, e.js.PurgeStream("KV_"+e.bucket)) })
+	e.assertValues(t, "/nats/kv/t1", map[string]string{"a": "old"})
+	outage(func() { require.NoError(t, e.kv.Delete("t1.a")) })
+
+	_, ok := e.read("/nats/kv/t1/a")
+	assert.False(t, ok)
+}
+
+// The old watch usually delivers an outage's deletes itself once it resumes, so
+// the reload's own handling of markers and missing keys is checked directly.
+func TestApplySnapshot_RemovesByMarkerAndTracksKeptKeys(t *testing.T) {
+	logger := &recordingLogger{}
+	transformer, err := NewDataTransformer(logger)
+	require.NoError(t, err)
+	store := inmem.NewFromObject(map[string]any{
+		"nats": map[string]any{"kv": map[string]any{"t1": map[string]any{"a": "old", "b": "old"}}},
+	})
+	snapshot := &tenantSnapshot{values: map[string][]byte{}, deleted: map[string]bool{"t1.a": true}}
+
+	loaded, err := transformer.applySnapshot(context.Background(), "t1", snapshot, store, false,
+		map[string]bool{"t1.a": true, "t1.b": true})
+
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{"t1.b": true}, loaded)
+	value, err := storage.ReadOne(context.Background(), store, storage.MustParsePath("/nats/kv/t1"))
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"b": "old"}, value)
 }

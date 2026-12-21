@@ -99,7 +99,7 @@ func (gw *BucketWatcher) Start() error {
 // apply brings the store in line with a snapshot and adopts its watch for
 // further changes. gw.mu must be held, with no watch loop running.
 func (gw *BucketWatcher) apply(ctx context.Context, snapshot *tenantSnapshot) error {
-	keys, err := gw.dataTransformer.applySnapshot(ctx, gw.bucketName, snapshot, gw.natsClient, gw.opaStore, gw.isRoot, gw.keys)
+	keys, err := gw.dataTransformer.applySnapshot(ctx, gw.bucketName, snapshot, gw.opaStore, gw.isRoot, gw.keys)
 	if err != nil {
 		_ = stopWatcher(snapshot.watcher)
 		return fmt.Errorf("failed to load data for tenant %s: %w", gw.bucketName, err)
@@ -119,7 +119,7 @@ func (gw *BucketWatcher) needsResync(gen uint64) bool {
 }
 
 // resync reloads the tenant behind a new watch, so that changes the old watch
-// missed, removed keys included, reach the store. On failure the data in the
+// missed, deletes included, reach the store. On failure the data in the
 // store is kept and the old watch goes on.
 func (gw *BucketWatcher) resync(ctx context.Context, gen uint64) error {
 	gw.mu.Lock()

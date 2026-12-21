@@ -3,11 +3,9 @@ package natsstore
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 
-	"github.com/nats-io/nats.go"
 	"github.com/open-policy-agent/opa/v1/logging"
 	"github.com/open-policy-agent/opa/v1/storage"
 )
@@ -62,14 +60,15 @@ func (dt *DataTransformer) LoadBucketDataBulk(ctx context.Context, bucketName st
 	}
 	defer func() { _ = stopWatcher(snapshot.watcher) }()
 
-	_, err = dt.applySnapshot(ctx, bucketName, snapshot, natsClient, opaStore, isRoot, nil)
+	_, err = dt.applySnapshot(ctx, bucketName, snapshot, opaStore, isRoot, nil)
 	return err
 }
 
 // applySnapshot writes a tenant's snapshot to the store and returns the keys it
-// now holds. On a reload, previous lists the keys applied before; those no
-// longer in the bucket are removed in the same transaction.
-func (dt *DataTransformer) applySnapshot(ctx context.Context, bucketName string, snapshot *tenantSnapshot, natsClient *NATSClient, opaStore storage.Store, isRoot bool, previous map[string]bool) (loaded map[string]bool, err error) {
+// now holds. On a reload, previous lists the keys applied before. One is removed
+// only if the snapshot holds its delete or purge marker. One that is simply
+// missing (an emptied, restored or re-created bucket) keeps its last value.
+func (dt *DataTransformer) applySnapshot(ctx context.Context, bucketName string, snapshot *tenantSnapshot, opaStore storage.Store, isRoot bool, previous map[string]bool) (loaded map[string]bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("panic in applySnapshot: %v", r)
@@ -78,41 +77,26 @@ func (dt *DataTransformer) applySnapshot(ctx context.Context, bucketName string,
 	}()
 
 	keys := snapshot.keys
-	var removed []string
-	// A key can be gone without a marker (purged markers, an age limit), so
-	// ask for it before removing it.
-	var kv nats.KeyValue
+	var removed, kept []string
 	for key := range previous {
 		if _, live := snapshot.values[key]; live {
 			continue
 		}
 		if snapshot.deleted[key] {
 			removed = append(removed, key)
-			continue
-		}
-		if kv == nil {
-			if kv, err = natsClient.getBucket(); err != nil {
-				return nil, fmt.Errorf("failed to get bucket: %w", err)
-			}
-		}
-		entry, err := kv.Get(key)
-		switch {
-		// Get refuses some keys a watch delivers; the snapshot is complete, so
-		// such a key is gone too.
-		case errors.Is(err, nats.ErrKeyNotFound), errors.Is(err, nats.ErrInvalidKey):
-			removed = append(removed, key)
-		case err != nil:
-			// Stop at the first failure: each one can take a request timeout.
-			return nil, fmt.Errorf("failed to get key '%s' from NATS: %w", key, err)
-		default:
-			snapshot.values[key] = entry.Value()
-			keys = append(keys, key)
+		} else {
+			kept = append(kept, key)
 		}
 	}
 
-	loaded = make(map[string]bool, len(keys))
+	loaded = make(map[string]bool, len(keys)+len(kept))
+	// Kept keys stay tracked, so that a later reload looks at them again.
+	for _, key := range kept {
+		loaded[key] = true
+	}
 	if len(keys) == 0 && len(removed) == 0 {
 		dt.logger.Debug("Tenant %s has no keys to load", bucketName)
+		reportKept(dt.logger, bucketName, len(kept))
 		return loaded, nil
 	}
 
@@ -149,7 +133,15 @@ func (dt *DataTransformer) applySnapshot(ctx context.Context, bucketName string,
 		return nil, fmt.Errorf("failed to commit transaction: %w", err)
 	}
 	dt.logger.Info("Loaded %d of %d keys and removed %d for bucket %s", written, len(keys), len(removed), bucketName)
+	reportKept(dt.logger, bucketName, len(kept))
 	return loaded, nil
+}
+
+func reportKept(logger logging.Logger, bucketName string, kept int) {
+	if kept > 0 {
+		logger.Error("Kept %d keys of bucket %s that are missing from NATS without a delete marker",
+			kept, bucketName)
+	}
 }
 
 // writeKey writes one key's value at its OPA path; a nil value removes it.
