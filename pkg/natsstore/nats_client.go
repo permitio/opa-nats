@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -25,13 +26,29 @@ type NATSClient struct {
 	logger    logging.Logger
 	mu        sync.RWMutex
 	connected bool
+	downSince time.Time // zero while connected
+	closing   bool      // set by Close, so it isn't reported as an outage
+
+	// events wakes the connection monitor. staleGen counts disconnects: a
+	// tenant loaded before the latest one has to be reloaded.
+	events   chan struct{}
+	staleGen atomic.Uint64
 }
+
+// failFastAfter is how long requests are still buffered for a reconnect before
+// reads that need the server fail immediately instead.
+const failFastAfter = 20 * time.Second
+
+// listTimeout bounds a key listing, which would otherwise wait forever on a
+// caller without a deadline while the server is away. A variable for tests.
+var listTimeout = 30 * time.Second
 
 // NewNATSClient creates a new NATS client with the given configuration.
 func NewNATSClient(config *Config, logger logging.Logger) (*NATSClient, error) {
 	client := &NATSClient{
 		config: config,
 		logger: logger,
+		events: make(chan struct{}, 1),
 	}
 
 	if err := client.connect(); err != nil {
@@ -44,11 +61,19 @@ func NewNATSClient(config *Config, logger logging.Logger) (*NATSClient, error) {
 // connect establishes connection to NATS and sets up K/V store.
 func (nc *NATSClient) connect() error {
 	opts := []nats.Option{
-		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
-			nc.logger.Warn("NATS disconnected: %v", err)
+		nats.DisconnectErrHandler(func(c *nats.Conn, err error) {
+			if nc.isClosing() || nc.replaced(c) {
+				return
+			}
+			nc.logger.Error("NATS disconnected, data may be stale until it reconnects: %v", err)
 			nc.setConnected(false)
+			nc.staleGen.Add(1)
+			nc.notify()
 		}),
-		nats.ReconnectHandler(func(_ *nats.Conn) {
+		nats.ReconnectHandler(func(c *nats.Conn) {
+			if nc.replaced(c) {
+				return
+			}
 			nc.logger.Info("NATS reconnected")
 			// Drop the cached bucket handle so the next getBucket re-opens it;
 			// the JetStream context/handle may have gone stale across the drop.
@@ -56,12 +81,25 @@ func (nc *NATSClient) connect() error {
 			nc.bucket = nil
 			nc.mu.Unlock()
 			nc.setConnected(true)
+			nc.notify()
 		}),
-		nats.ClosedHandler(func(_ *nats.Conn) {
-			nc.logger.Info("NATS connection closed")
+		nats.ClosedHandler(func(c *nats.Conn) {
+			if nc.replaced(c) {
+				return
+			}
 			nc.setConnected(false)
+			if nc.isClosing() {
+				nc.logger.Info("NATS connection closed")
+				return
+			}
+			nc.logger.Error("NATS connection closed unexpectedly, dialing a new one")
+			nc.staleGen.Add(1)
+			nc.notify()
 		}),
-		nats.MaxReconnects(nc.config.MaxReconnectAttempts),
+		// Never give up: max_reconnect_attempts is deliberately not used, and
+		// repeated authentication errors must not close the connection either.
+		nats.MaxReconnects(-1),
+		nats.IgnoreAuthErrorAbort(),
 		nats.ReconnectWait(time.Duration(nc.config.ReconnectWait)),
 	}
 
@@ -114,8 +152,11 @@ func (nc *NATSClient) connect() error {
 		return fmt.Errorf("failed to create JetStream context: %w", err)
 	}
 
+	nc.mu.Lock()
 	nc.conn = conn
 	nc.js = js
+	nc.bucket = nil
+	nc.mu.Unlock()
 	nc.setConnected(true)
 
 	nc.logger.Info("Connected to NATS at %s", nc.config.ServerURL)
@@ -135,6 +176,58 @@ func (nc *NATSClient) setConnected(connected bool) {
 	nc.mu.Lock()
 	defer nc.mu.Unlock()
 	nc.connected = connected
+	switch {
+	case connected:
+		nc.downSince = time.Time{}
+	case nc.downSince.IsZero():
+		nc.downSince = time.Now()
+	}
+}
+
+// notify wakes the connection monitor without blocking.
+func (nc *NATSClient) notify() {
+	select {
+	case nc.events <- struct{}{}:
+	default:
+	}
+}
+
+func (nc *NATSClient) isClosing() bool {
+	nc.mu.RLock()
+	defer nc.mu.RUnlock()
+	return nc.closing
+}
+
+func (nc *NATSClient) connection() *nats.Conn {
+	nc.mu.RLock()
+	defer nc.mu.RUnlock()
+	return nc.conn
+}
+
+// replaced reports whether c is a closed connection that has since been
+// replaced; its late callbacks must not describe the current one.
+func (nc *NATSClient) replaced(c *nats.Conn) bool {
+	current := nc.connection()
+	return current != nil && current != c
+}
+
+// longDisconnected reports whether the server has been away long enough that
+// waiting for it is pointless.
+func (nc *NATSClient) longDisconnected() bool {
+	nc.mu.RLock()
+	defer nc.mu.RUnlock()
+	return !nc.downSince.IsZero() && time.Since(nc.downSince) > failFastAfter
+}
+
+// Close closes the connection for good.
+func (nc *NATSClient) Close() {
+	nc.mu.Lock()
+	nc.closing = true
+	conn := nc.conn
+	nc.mu.Unlock()
+	if conn != nil {
+		conn.Close()
+	}
 }
 
 // getBucket opens (once) and returns the single muxed bucket handle.
@@ -190,10 +283,15 @@ func (nc *NATSClient) tenantKeys(ctx context.Context, tenant string) ([]string, 
 	if err := validateTenant(tenant); err != nil {
 		return nil, err
 	}
+	if nc.longDisconnected() {
+		return nil, fmt.Errorf("failed to list keys for tenant %s: disconnected from NATS", tenant)
+	}
 	kv, err := nc.getBucket()
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, listTimeout)
+	defer cancel()
 	w, err := kv.Watch(tenant+".>", nats.IgnoreDeletes(), nats.MetaOnly(), nats.Context(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("failed to list keys for tenant %s: %w", tenant, err)

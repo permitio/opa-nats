@@ -3,6 +3,7 @@ package natsstore
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -54,94 +55,122 @@ func (dt *DataTransformer) NATSKeyToOPAPath(fullKey string, isRoot bool) (storag
 }
 
 // LoadBucketDataBulk loads all keys for a bucket from NATS and stores them in OPA store
-func (dt *DataTransformer) LoadBucketDataBulk(ctx context.Context, bucketName string, natsClient *NATSClient, opaStore storage.Store, isRoot bool) (err error) {
+func (dt *DataTransformer) LoadBucketDataBulk(ctx context.Context, bucketName string, natsClient *NATSClient, opaStore storage.Store, isRoot bool) error {
+	_, err := dt.loadBucket(ctx, bucketName, natsClient, opaStore, isRoot, nil)
+	return err
+}
+
+// loadBucket writes a tenant's keys to the store and returns the keys it now
+// holds. previous is nil on a first load. On a reload it lists the keys applied
+// before: those no longer in the bucket are removed in the same transaction,
+// and any read error aborts the reload so nothing is removed or left half done.
+func (dt *DataTransformer) loadBucket(ctx context.Context, bucketName string, natsClient *NATSClient, opaStore storage.Store, isRoot bool, previous map[string]bool) (loaded map[string]bool, err error) {
 	dt.logger.Debug("Loading bulk data for bucket: %s", bucketName)
 
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("panic in LoadBucketDataBulk: %v", r)
-			dt.logger.Error("Panic in LoadBucketDataBulk: %v", r)
+			err = fmt.Errorf("panic in loadBucket: %v", r)
+			dt.logger.Error("Panic in loadBucket: %v", r)
 		}
 	}()
 
 	// Open the single muxed bucket (handle is cached) for per-key Get below.
 	kv, err := natsClient.getBucket()
 	if err != nil {
-		return fmt.Errorf("failed to get bucket: %w", err)
+		return nil, fmt.Errorf("failed to get bucket: %w", err)
 	}
 
 	// List ONLY this tenant's keys via a prefix-filtered watch — never enumerate
 	// the whole muxed bucket. bucketName is the tenant token. Keys are full
 	// muxed keys ("<tenant>.<rest>").
-	dt.logger.Debug("Getting keys for tenant %s", bucketName)
 	keys, err := natsClient.tenantKeys(ctx, bucketName)
 	if err != nil {
 		dt.logger.Error("Failed to list keys for tenant %s: %v", bucketName, err)
-		return fmt.Errorf("failed to list keys for tenant %s: %w", bucketName, err)
+		return nil, fmt.Errorf("failed to list keys for tenant %s: %w", bucketName, err)
 	}
-	if len(keys) == 0 {
+	listed := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		listed[key] = true
+	}
+	// A key missing from the listing is only removed once Get confirms it.
+	for key := range previous {
+		if !listed[key] {
+			keys = append(keys, key)
+		}
+	}
+
+	// Read everything before opening the write transaction.
+	loaded = make(map[string]bool, len(keys))
+	values := make(map[string]any, len(keys))
+	var removed []string
+	for _, key := range keys {
+		entry, err := kv.Get(key)
+		switch {
+		case errors.Is(err, nats.ErrKeyNotFound):
+			if previous[key] {
+				removed = append(removed, key)
+			}
+			continue
+		case err != nil && previous != nil:
+			return nil, fmt.Errorf("failed to get key '%s' from NATS: %w", key, err)
+		case err != nil:
+			dt.logger.Warn("Failed to load key '%s' for bucket '%s': %v", key, bucketName, err)
+		default:
+			var value any
+			if err := json.Unmarshal(entry.Value(), &value); err != nil {
+				// If JSON unmarshal fails, store as string
+				value = string(entry.Value())
+			}
+			values[key] = value
+		}
+		loaded[key] = true
+	}
+	if len(values) == 0 && len(removed) == 0 {
 		dt.logger.Debug("Tenant %s has no keys to load", bucketName)
-		return nil
+		return loaded, nil
 	}
-	dt.logger.Debug("Found %d keys for tenant %s", len(keys), bucketName)
-	// Convert NATS keys to OPA base paths for the transaction
-	basePaths := make([]string, 0)
-	basePathSet := make(map[string]bool)
-	for _, natsKey := range keys {
-		opaPath, err := dt.NATSKeyToOPAPath(natsKey, isRoot)
-		if err != nil {
-			dt.logger.Warn("Failed to convert NATS key to OPA path: %v", err)
+
+	txn, err := opaStore.NewTransaction(ctx, storage.TransactionParams{
+		Context: storage.NewContext(),
+		Write:   true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create transaction: %w", err)
+	}
+
+	// Removals go first, so they can't take a key written below with them.
+	for _, key := range removed {
+		if err := dt.writeKey(ctx, key, nil, opaStore, txn, isRoot); err != nil {
+			opaStore.Abort(ctx, txn)
+			return nil, fmt.Errorf("failed to remove key '%s': %w", key, err)
+		}
+	}
+	written := 0
+	for _, key := range keys {
+		value, ok := values[key]
+		if !ok {
 			continue
 		}
-		// Use the base path (without the last element) for transaction
-		if len(opaPath) > 1 {
-			basePath := strings.Join(opaPath[:len(opaPath)-1], "/")
-			if !basePathSet[basePath] {
-				basePaths = append(basePaths, basePath)
-				basePathSet[basePath] = true
-			}
+		if err := dt.writeKey(ctx, key, value, opaStore, txn, isRoot); err != nil {
+			dt.logger.Warn("Failed to load key '%s' for bucket '%s': %v", key, bucketName, err)
+			continue
 		}
+		written++
 	}
-	// Create a transaction for bulk operations
-	dt.logger.Debug("Creating transaction with base paths: %v", basePaths)
-	txn, err := opaStore.NewTransaction(
-		ctx,
-		storage.TransactionParams{
-			BasePaths: basePaths,
-			Context:   storage.NewContext(),
-			Write:     true,
-		},
-	)
+	if err := opaStore.Commit(ctx, txn); err != nil {
+		return nil, fmt.Errorf("failed to commit transaction: %w", err)
+	}
+	dt.logger.Info("Loaded %d of %d keys and removed %d for bucket %s", written, len(values), len(removed), bucketName)
+	return loaded, nil
+}
+
+// writeKey writes one key's value at its OPA path; a nil value removes it.
+func (dt *DataTransformer) writeKey(ctx context.Context, natsKey string, value any, opaStore storage.Store, txn storage.Transaction, isRoot bool) error {
+	opaPath, err := dt.NATSKeyToOPAPath(natsKey, isRoot)
 	if err != nil {
-		dt.logger.Error("Failed to create transaction: %v", err)
-		return fmt.Errorf("failed to create transaction: %w", err)
+		return fmt.Errorf("failed to convert NATS key to OPA path: %w", err)
 	}
-	dt.logger.Debug("Transaction created successfully")
-	successfulKeys := 0
-	defer func(ctx context.Context, opaStore storage.Store, txn storage.Transaction) {
-		if err != nil {
-			opaStore.Abort(ctx, txn)
-		} else {
-			if err := opaStore.Commit(ctx, txn); err != nil {
-				dt.logger.Error("failed to commit transaction: %v", err)
-			} else if successfulKeys != len(keys) {
-				dt.logger.Info("failed to load %d keys for bucket %s", len(keys)-successfulKeys, bucketName)
-			} else {
-				dt.logger.Info("Successfully loaded %d keys for bucket %s", len(keys), bucketName)
-			}
-		}
-	}(ctx, opaStore, txn)
-
-	// Load each key from NATS and store in OPA
-	for _, natsKey := range keys {
-		if err := dt.loadSingleKey(ctx, natsKey, kv, opaStore, txn, isRoot); err != nil {
-			dt.logger.Warn("Failed to load key '%s' for bucket '%s': %v", natsKey, bucketName, err)
-		} else {
-			successfulKeys++
-		}
-	}
-
-	return nil
+	return dt.updateOPAStore(ctx, opaPath, value, opaStore, txn)
 }
 
 func (dt *DataTransformer) updateOPAStore(ctx context.Context, opaPath storage.Path, value any, opaStore storage.Store, txn storage.Transaction) error {
@@ -282,35 +311,6 @@ func (dt *DataTransformer) createNestedStructure(ctx context.Context, fullPath s
 	}
 
 	dt.logger.Debug("Created nested structure from %v", pathToCreate)
-	return nil
-}
-
-// loadSingleKey loads a single key from NATS KV and stores it in OPA store
-func (dt *DataTransformer) loadSingleKey(ctx context.Context, natsKey string, kv nats.KeyValue, opaStore storage.Store, txn storage.Transaction, isRoot bool) error {
-	// Get value from NATS
-	entry, err := kv.Get(natsKey)
-	if err != nil {
-		return fmt.Errorf("failed to get key '%s' from NATS: %w", natsKey, err)
-	}
-
-	// Parse JSON value
-	var value interface{}
-	if err := json.Unmarshal(entry.Value(), &value); err != nil {
-		// If JSON unmarshal fails, store as string
-		value = string(entry.Value())
-	}
-
-	// Convert NATS key to OPA path
-	opaPath, err := dt.NATSKeyToOPAPath(natsKey, isRoot)
-	if err != nil {
-		return fmt.Errorf("failed to convert NATS key to OPA path: %w", err)
-	}
-
-	if err := dt.updateOPAStore(ctx, opaPath, value, opaStore, txn); err != nil {
-		return fmt.Errorf("failed to update OPA store: %w", err)
-	}
-
-	dt.logger.Debug("Loaded key '%s' -> '%v' into OPA store", natsKey, opaPath)
 	return nil
 }
 

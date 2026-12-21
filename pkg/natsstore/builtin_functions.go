@@ -16,6 +16,7 @@ type BucketDataManager struct {
 	logger          logging.Logger
 	config          *Config
 	started         bool
+	stopMonitor     func() // set once monitor runs
 }
 
 // NewBucketDataManager creates a new bucket data manager
@@ -65,11 +66,16 @@ func (gdm *BucketDataManager) Stop(_ context.Context) error {
 		return nil
 	}
 
+	// First, so no reload runs while the watchers are torn down.
+	if gdm.stopMonitor != nil {
+		gdm.stopMonitor()
+	}
+
 	if err := gdm.watcherManager.Stop(); err != nil {
 		gdm.logger.Error("Error stopping bucket watcher manager: %v", err)
 	}
 
-	// NATS client doesn't have Stop method - connection is managed via config
+	// The NATS connection is closed by the plugin, which knows when it is done with it.
 	gdm.started = false
 	gdm.logger.Info("Bucket data manager stopped")
 	return nil

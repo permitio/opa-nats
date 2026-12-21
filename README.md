@@ -29,7 +29,6 @@ The main public library code is in [`pkg/natsstore`](pkg/natsstore/). The [`cmd/
 - **Simple LRU Cache**: Just an LRU cache with NATS K/V backing - not a full store implementation
 - **Smart Path Routing**: Only caches specific paths (schemas, resource_types, etc.) in NATS
 - **Automatic Updates**: Watches NATS K/V for changes and automatically updates the cache
-- **TTL Support**: Configurable time-to-live for cached entries
 - **Struct Embedding**: Uses Go struct embedding for clean runtime store override
 - **Production Ready**: Includes connection management, error handling, and monitoring
 
@@ -43,9 +42,6 @@ plugins:
     server_url: "nats://localhost:4222"
     bucket: "POLICY_DATA"   # REQUIRED: the single muxed K/V bucket holding every tenant
                      # as keys "<tenant>.<key...>"
-    ttl: "10m"
-    refresh_interval: "30s"
-    max_reconnect_attempts: 10
     reconnect_wait: "2s"
     max_bucket_watchers: 10   # LRU cap on concurrent per-tenant watchers
     root_tenant: ""  # Optional - a tenant whose subtree mounts at the OPA data root
@@ -75,9 +71,9 @@ services:
 |--------|------|---------|-------------|
 | `server_url` | string | `"nats://localhost:4222"` | NATS server URL |
 | `bucket` | string | **(required)** | The single muxed K/V bucket name (keys `<tenant>.<key>`). Mandatory — no default; must match the producer's bucket. |
-| `ttl` | duration | `"10m"` | TTL for cache entries |
-| `refresh_interval` | duration | `"30s"` | How often to refresh cache from NATS |
-| `max_reconnect_attempts` | int | `10` | Maximum reconnection attempts |
+| `ttl` | duration | | No effect. Still accepted for existing configs |
+| `refresh_interval` | duration | | No effect. Still accepted for existing configs |
+| `max_reconnect_attempts` | int | | No effect: the plugin never stops reconnecting. Still accepted for existing configs |
 | `reconnect_wait` | duration | `"2s"` | Wait time between reconnection attempts |
 | `max_bucket_watchers` | int | `10` | Maximum number of bucket watchers in LRU cache |
 | `root_tenant` | string | `""` | A tenant whose subtree mounts at the OPA data root instead of under `data.nats.kv.<tenant>` (optional) |
@@ -90,6 +86,26 @@ services:
 | `tls_ca_cert` | string | `""` | Path to TLS CA certificate |
 | `tls_insecure` | bool | `false` | Skip TLS certificate verification |
 | `domain` | string | `""` | JetStream domain; scopes API calls to `$JS.<domain>.API`. Needed when NATS is reached across a leafnode boundary (optional) |
+
+## Connection loss and plugin status
+
+The first connection has to succeed, or OPA fails to start. After that the plugin
+reconnects forever, waiting `reconnect_wait` between attempts. While it is away,
+OPA keeps answering from the data it already holds. Tenants that aren't loaded
+yet can't be loaded: after 20 seconds those calls fail at once.
+
+After reconnecting, every watched tenant is reloaded, so keys deleted or purged
+in the meantime are removed from the store too.
+
+The plugin reports its status to OPA as `OK`, or as `ERROR` from the disconnect
+until the reload has finished. It shows up in:
+
+- `/health?plugins` (plain `/health` and `/health?bundles` don't include it)
+- the `plugin_status_gauge{name="nats"}` metric, with `status: {prometheus: true}`
+- OPA's status API and status updates
+
+The status describes the connection to `server_url` only. It doesn't see a
+broken link between that server and others, such as a leafnode connection.
 
 ## Built-in Functions
 
@@ -202,7 +218,6 @@ See [`examples/opa-nats/docker-compose.yaml`](examples/opa-nats/docker-compose.y
 2. **Simple Cache**: Creates an LRU cache backed by NATS K/V (not a full store implementation)
 3. **Path-Based Routing**: Only specific paths (schemas, resource_types, etc.) use the NATS cache
 4. **Auto-Updates**: Watches for K/V changes and automatically updates the cache
-5. **TTL Management**: Cache entries expire based on the configured TTL
 6. **Transparent Operation**: All other OPA functionality (policies, etc.) works normally through the embedded store
 
 ## Store Architecture
@@ -258,17 +273,12 @@ The plugin maps OPA storage paths to NATS K/V keys using dot notation:
 
 ## Monitoring
 
-The plugin provides statistics through the OPA status API:
+The plugin's status (see [Connection loss and plugin status](#connection-loss-and-plugin-status))
+is part of the OPA status API:
 
 ```bash
 curl http://localhost:8181/v1/status
 ```
-
-Statistics include:
-- Cache size and capacity
-- NATS connection status
-- Number of registered triggers
-- Policy count
 
 ## NATS Setup
 
@@ -353,8 +363,8 @@ This library uses GitHub Actions for CI, including linting, build, security chec
 
 1. **Connection Failed**: Check NATS server URL and authentication
 2. **Bucket Not Found**: Ensure the K/V bucket exists or the plugin has permissions to create it
-3. **Cache Misses**: Check TTL settings and NATS connectivity
-4. **Performance Issues**: Adjust cache size and refresh intervals
+3. **Cache Misses**: Check NATS connectivity
+4. **Performance Issues**: Adjust `max_bucket_watchers`
 
 ### Logs
 

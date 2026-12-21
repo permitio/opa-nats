@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/nats-io/nats.go"
@@ -35,6 +37,9 @@ type BucketWatcher struct {
 	stopReq           chan struct{}
 	watcherLoopExited chan struct{}
 	isRoot            bool
+	keys              map[string]bool // keys of this tenant applied to the store
+	broken            atomic.Bool     // the watch is gone and has to be redone
+	syncedGen         atomic.Uint64   // NATSClient.staleGen at the last full load
 }
 
 // NewBucketWatcher creates a new bucket-specific watcher.
@@ -71,25 +76,11 @@ func (gw *BucketWatcher) Start() error {
 		return err
 	}
 
-	// Open the single muxed bucket (handle is cached).
-	kv, err := gw.natsClient.getBucket()
-	if err != nil {
-		return fmt.Errorf("failed to get bucket: %w", err)
+	gen := gw.natsClient.staleGen.Load()
+	if err := gw.loadAndWatch(gw.ctx); err != nil {
+		return err
 	}
-	if err := gw.dataTransformer.LoadBucketDataBulk(gw.ctx, gw.bucketName, gw.natsClient, gw.opaStore, gw.isRoot); err != nil {
-		return fmt.Errorf("failed to load data for tenant %s: %w", gw.bucketName, err)
-	}
-
-	// Watch ONLY this tenant's slice. gw.bucketName is the tenant token; the
-	// single-filter "<tenant>.>" maps to the scopeable extended consumer form
-	// (one ordered consumer per watched tenant), never the whole bucket.
-	watchPattern := gw.bucketName + ".>"
-	watcher, err := kv.Watch(watchPattern, nats.Context(gw.ctx))
-	if err != nil {
-		return fmt.Errorf("failed to create watcher for tenant %s: %w", gw.bucketName, err)
-	}
-
-	gw.watcher = watcher
+	gw.syncedGen.Store(gen)
 	gw.started = true
 
 	// Start watching in background
@@ -99,6 +90,70 @@ func (gw *BucketWatcher) Start() error {
 	// tell "watching this bucket, no updates yet" from "never started watching".
 	gw.logger.Info("Started bucket watcher for bucket %s", gw.bucketName)
 	return nil
+}
+
+// loadAndWatch brings the store in line with the bucket and watches it for
+// further changes. gw.mu must be held.
+func (gw *BucketWatcher) loadAndWatch(ctx context.Context) error {
+	// Open the single muxed bucket (handle is cached).
+	kv, err := gw.natsClient.getBucket()
+	if err != nil {
+		return fmt.Errorf("failed to get bucket: %w", err)
+	}
+	keys, err := gw.dataTransformer.loadBucket(ctx, gw.bucketName, gw.natsClient, gw.opaStore, gw.isRoot, gw.keys)
+	if err != nil {
+		return fmt.Errorf("failed to load data for tenant %s: %w", gw.bucketName, err)
+	}
+	gw.keys = keys
+
+	// Watch ONLY this tenant's slice. gw.bucketName is the tenant token; the
+	// single-filter "<tenant>.>" maps to the scopeable extended consumer form
+	// (one ordered consumer per watched tenant), never the whole bucket.
+	//
+	// No nats.Context here: the client would reuse it to recreate the consumer,
+	// where a context without a deadline can block forever on a lost request.
+	watcher, err := kv.Watch(gw.bucketName + ".>")
+	if err != nil {
+		return fmt.Errorf("failed to create watcher for tenant %s: %w", gw.bucketName, err)
+	}
+	gw.watcher = watcher
+	return nil
+}
+
+func (gw *BucketWatcher) needsResync(gen uint64) bool {
+	return gw.broken.Load() || gw.syncedGen.Load() < gen
+}
+
+// resync replaces the watch and reloads the tenant, so that changes the old
+// watch missed, removed keys included, reach the store. On failure the data
+// already in the store is kept.
+func (gw *BucketWatcher) resync(ctx context.Context, gen uint64) error {
+	gw.mu.Lock()
+	defer gw.mu.Unlock()
+	if !gw.started || !gw.needsResync(gen) {
+		return nil
+	}
+
+	close(gw.stopReq)
+	<-gw.watcherLoopExited
+	if gw.watcher != nil {
+		if err := gw.watcher.Stop(); err != nil {
+			gw.logger.Debug("Failed to stop old watcher for bucket %s: %v", gw.bucketName, err)
+		}
+		gw.watcher = nil
+	}
+	gw.stopReq = make(chan struct{})
+	gw.watcherLoopExited = make(chan struct{})
+
+	err := gw.loadAndWatch(ctx)
+	gw.broken.Store(err != nil)
+	if err == nil {
+		gw.syncedGen.Store(gen)
+		gw.logger.Info("Resynchronized bucket %s", gw.bucketName)
+	}
+	// Runs even without a watcher, so that Stop's handshake still works.
+	go gw.watchLoop()
+	return err
 }
 
 func (gw *BucketWatcher) cleanOPAStore() error {
@@ -169,11 +224,25 @@ func (gw *BucketWatcher) watchLoop() {
 		gw.logger.Debug("Watch loop ended for bucket: %s", gw.bucketName)
 	}()
 
+	var updates <-chan nats.KeyValueEntry // stays nil without a watcher
+	if gw.watcher != nil {
+		updates = gw.watcher.Updates()
+	}
 	for {
 		select {
 		case <-gw.stopReq:
 			return
-		case entry := <-gw.watcher.Updates():
+		case entry, ok := <-updates:
+			if !ok {
+				// The client gave up on the subscription.
+				gw.logger.Error("Watch for bucket %s ended unexpectedly", gw.bucketName)
+				updates = nil
+				gw.broken.Store(true)
+				if gw.natsClient != nil {
+					gw.natsClient.notify()
+				}
+				continue
+			}
 			if entry == nil {
 				continue
 			}
@@ -251,6 +320,15 @@ func (gw *BucketWatcher) handleKVUpdate(entry nats.KeyValueEntry) {
 		gw.logger.Warn("Ignoring unsupported NATS K/V operation %s for bucket %s, key %s (revision %d)",
 			opName, gw.bucketName, key, revision)
 		return
+	}
+
+	if gw.keys == nil {
+		gw.keys = map[string]bool{}
+	}
+	if op == nats.KeyValuePut {
+		gw.keys[key] = true
+	} else {
+		delete(gw.keys, key)
 	}
 
 	gw.logger.Info("Applied NATS K/V %s to OPA store: bucket=%s key=%s path=%s revision=%d",
@@ -381,6 +459,54 @@ func (gwm *BucketWatcherManager) CreateRootWatcher(opaStore storage.Store) (*Buc
 	gwm.mu.Unlock()
 	return watcher, nil
 }
+
+// stale reports whether any watcher needs a reload.
+func (gwm *BucketWatcherManager) stale(gen uint64) bool {
+	gwm.mu.RLock()
+	defer gwm.mu.RUnlock()
+	if gwm.rootWatcher != nil && gwm.rootWatcher.needsResync(gen) {
+		return true
+	}
+	for _, watcher := range gwm.watchers.Values() {
+		if watcher.needsResync(gen) {
+			return true
+		}
+	}
+	return false
+}
+
+// resync reloads every watcher that is out of date. A tenant that fails doesn't
+// stop the others, and only the failed ones are redone on the next call.
+func (gwm *BucketWatcherManager) resync(ctx context.Context, gen uint64) error {
+	// createMu drains in-flight creates, so none is missed.
+	gwm.createMu.Lock()
+	gwm.mu.RLock()
+	watchers := gwm.watchers.Values()
+	if gwm.rootWatcher != nil {
+		watchers = append(watchers, gwm.rootWatcher)
+	}
+	gwm.mu.RUnlock()
+	gwm.createMu.Unlock()
+
+	var firstErr error
+	for _, watcher := range watchers {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if conn := gwm.natsClient.connection(); !conn.IsConnected() {
+			return fmt.Errorf("disconnected from NATS")
+		}
+		loadCtx, cancel := context.WithTimeout(ctx, resyncTimeout)
+		err := watcher.resync(loadCtx, gen)
+		cancel()
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+const resyncTimeout = time.Minute
 
 // GetOrCreateWatcher gets an existing watcher for a bucket or creates a new one.
 //

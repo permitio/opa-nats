@@ -145,7 +145,7 @@ func (f *PluginFactory) getDataBuiltin(bctx rego.BuiltinContext, bucketTerm *ast
 // should be SKIPPED (e.g. its Get failed) — a skipped key is omitted entirely
 // rather than written as an explicit null, since a key flipping to null can
 // change an authz decision. A non-JSON value is stored as a JSON string,
-// mirroring loadSingleKey, so this read path and the bulk-load path agree.
+// mirroring loadBucket, so this read path and the bulk-load path agree.
 func buildTenantJSON(tenant string, keys []string, get func(key string) []byte) []byte {
 	prefix := tenant + "."
 	jsonBytes := []byte("{}")
@@ -288,6 +288,8 @@ func (f *PluginFactory) Validate(manager *plugins.Manager, config []byte) (any, 
 		return nil, fmt.Errorf("invalid plugin config: %w", err)
 	}
 
+	warnUnusedSettings(logger, pluginConfig)
+
 	// Apply defaults for optional fields
 	f.applyDefaults(pluginConfig)
 
@@ -301,14 +303,32 @@ func (f *PluginFactory) Validate(manager *plugins.Manager, config []byte) (any, 
 	// Store reference to original store
 	f.originalStore = manager.Store
 
-	// Create the bucket data manager during plugin creation
-	_, err := NewNATSClient(pluginConfig, logger)
+	// Fail at startup if the server can't be reached, rather than serve with no data.
+	client, err := NewNATSClient(pluginConfig, logger)
 	if err != nil {
 		logger.Error("Failed to connect to NATS: %v", err)
 		return nil, fmt.Errorf("failed to connect to NATS: %w", err)
 	}
+	client.Close()
 
 	return pluginConfig, nil
+}
+
+// warnUnusedSettings names the accepted settings that have no effect.
+func warnUnusedSettings(logger logging.Logger, config *Config) {
+	var unused []string
+	if config.TTL != 0 {
+		unused = append(unused, "ttl")
+	}
+	if config.RefreshInterval != 0 {
+		unused = append(unused, "refresh_interval")
+	}
+	if config.MaxReconnectAttempts != 0 {
+		unused = append(unused, "max_reconnect_attempts")
+	}
+	if len(unused) > 0 {
+		logger.Warn("NATS plugin settings with no effect, safe to remove: %s", strings.Join(unused, ", "))
+	}
 }
 
 // applyDefaults applies default values for optional configuration fields.
@@ -396,6 +416,8 @@ func (p *Plugin) Start(ctx context.Context) error {
 		}
 	}
 
+	p.bucketDataManager.monitor(p.reportStatus)
+
 	p.logger.Info("NATS plugin started successfully")
 	return nil
 }
@@ -407,8 +429,13 @@ func (p *Plugin) Stop(ctx context.Context) {
 	if err := p.bucketDataManager.Stop(ctx); err != nil {
 		p.logger.Error("Error stopping bucket data manager: %v", err)
 	}
+	p.bucketDataManager.natsClient.Close()
 
 	p.logger.Info("NATS plugin stopped")
+}
+
+func (p *Plugin) reportStatus(status *plugins.Status) {
+	p.manager.UpdatePluginStatus(PluginName, status)
 }
 
 // Reconfigure updates the plugin configuration.
@@ -433,6 +460,7 @@ func (p *Plugin) Reconfigure(ctx context.Context, config any) {
 	bucketDataManager, err := NewBucketDataManager(newConfig, p.logger)
 	if err != nil {
 		p.logger.Error("Failed to create new bucket data manager during reconfiguration: %v", err)
+		p.reportStatus(&plugins.Status{State: plugins.StateErr, Message: "reconfiguration failed"})
 		return
 	}
 
@@ -441,7 +469,9 @@ func (p *Plugin) Reconfigure(ctx context.Context, config any) {
 		return
 	}
 
+	p.bucketDataManager.natsClient.Close()
 	p.bucketDataManager = bucketDataManager
+	p.bucketDataManager.monitor(p.reportStatus)
 
 	p.logger.Info("NATS K/V data injection plugin reconfigured successfully")
 }
