@@ -58,19 +58,19 @@ func TestMuxedTenantIsolation_Integration(t *testing.T) {
 	client, err := NewNATSClient(cfg, logging.Get())
 	require.NoError(t, err)
 
-	t.Run("tenantKeys returns only the tenant's slice", func(t *testing.T) {
-		k1, err := client.tenantKeys(context.Background(), "t1")
+	t.Run("snapshot returns only the tenant's slice", func(t *testing.T) {
+		k1, err := client.snapshot(context.Background(), "t1")
 		require.NoError(t, err)
-		assert.ElementsMatch(t, []string{"t1.members", "t1.profile.name"}, k1)
+		assert.ElementsMatch(t, []string{"t1.members", "t1.profile.name"}, k1.keys)
 
-		k2, err := client.tenantKeys(context.Background(), "t2")
+		k2, err := client.snapshot(context.Background(), "t2")
 		require.NoError(t, err)
-		assert.ElementsMatch(t, []string{"t2.secret"}, k2)
+		assert.ElementsMatch(t, []string{"t2.secret"}, k2.keys)
 
 		// an unknown tenant gets nothing (not the whole bucket)
-		k3, err := client.tenantKeys(context.Background(), "t9")
+		k3, err := client.snapshot(context.Background(), "t9")
 		require.NoError(t, err)
-		assert.Empty(t, k3)
+		assert.Empty(t, k3.keys)
 	})
 
 	t.Run("bulk load places tenant data at data.nats.kv.<tenant> and excludes others", func(t *testing.T) {

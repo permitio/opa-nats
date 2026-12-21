@@ -77,7 +77,11 @@ func (gw *BucketWatcher) Start() error {
 	}
 
 	gen := gw.natsClient.staleGen.Load()
-	if err := gw.loadAndWatch(gw.ctx); err != nil {
+	snapshot, err := gw.natsClient.snapshot(gw.ctx, gw.bucketName)
+	if err != nil {
+		return fmt.Errorf("failed to read tenant %s: %w", gw.bucketName, err)
+	}
+	if err := gw.apply(gw.ctx, snapshot); err != nil {
 		return err
 	}
 	gw.syncedGen.Store(gen)
@@ -92,31 +96,21 @@ func (gw *BucketWatcher) Start() error {
 	return nil
 }
 
-// loadAndWatch brings the store in line with the bucket and watches it for
-// further changes. gw.mu must be held.
-func (gw *BucketWatcher) loadAndWatch(ctx context.Context) error {
-	// Open the single muxed bucket (handle is cached).
-	kv, err := gw.natsClient.getBucket()
+// apply brings the store in line with a snapshot and adopts its watch for
+// further changes. gw.mu must be held, with no watch loop running.
+func (gw *BucketWatcher) apply(ctx context.Context, snapshot *tenantSnapshot) error {
+	keys, err := gw.dataTransformer.applySnapshot(ctx, gw.bucketName, snapshot, gw.natsClient, gw.opaStore, gw.isRoot, gw.keys)
 	if err != nil {
-		return fmt.Errorf("failed to get bucket: %w", err)
-	}
-	keys, err := gw.dataTransformer.loadBucket(ctx, gw.bucketName, gw.natsClient, gw.opaStore, gw.isRoot, gw.keys)
-	if err != nil {
+		_ = stopWatcher(snapshot.watcher)
 		return fmt.Errorf("failed to load data for tenant %s: %w", gw.bucketName, err)
 	}
-	gw.keys = keys
-
-	// Watch ONLY this tenant's slice. gw.bucketName is the tenant token; the
-	// single-filter "<tenant>.>" maps to the scopeable extended consumer form
-	// (one ordered consumer per watched tenant), never the whole bucket.
-	//
-	// No nats.Context here: the client would reuse it to recreate the consumer,
-	// where a context without a deadline can block forever on a lost request.
-	watcher, err := kv.Watch(gw.bucketName + ".>")
-	if err != nil {
-		return fmt.Errorf("failed to create watcher for tenant %s: %w", gw.bucketName, err)
+	if gw.watcher != nil {
+		if err := stopWatcher(gw.watcher); err != nil {
+			gw.logger.Debug("Failed to stop old watcher for bucket %s: %v", gw.bucketName, err)
+		}
 	}
-	gw.watcher = watcher
+	gw.keys = keys
+	gw.watcher = snapshot.watcher
 	return nil
 }
 
@@ -124,9 +118,9 @@ func (gw *BucketWatcher) needsResync(gen uint64) bool {
 	return gw.broken.Load() || gw.syncedGen.Load() < gen
 }
 
-// resync replaces the watch and reloads the tenant, so that changes the old
-// watch missed, removed keys included, reach the store. On failure the data
-// already in the store is kept.
+// resync reloads the tenant behind a new watch, so that changes the old watch
+// missed, removed keys included, reach the store. On failure the data in the
+// store is kept and the old watch goes on.
 func (gw *BucketWatcher) resync(ctx context.Context, gen uint64) error {
 	gw.mu.Lock()
 	defer gw.mu.Unlock()
@@ -134,24 +128,23 @@ func (gw *BucketWatcher) resync(ctx context.Context, gen uint64) error {
 		return nil
 	}
 
+	// Read while the old watch still delivers.
+	snapshot, err := gw.natsClient.snapshot(ctx, gw.bucketName)
+	if err != nil {
+		return fmt.Errorf("failed to read tenant %s: %w", gw.bucketName, err)
+	}
+
 	close(gw.stopReq)
 	<-gw.watcherLoopExited
-	if gw.watcher != nil {
-		if err := gw.watcher.Stop(); err != nil {
-			gw.logger.Debug("Failed to stop old watcher for bucket %s: %v", gw.bucketName, err)
-		}
-		gw.watcher = nil
-	}
 	gw.stopReq = make(chan struct{})
 	gw.watcherLoopExited = make(chan struct{})
 
-	err := gw.loadAndWatch(ctx)
-	gw.broken.Store(err != nil)
+	err = gw.apply(ctx, snapshot)
 	if err == nil {
+		gw.broken.Store(false)
 		gw.syncedGen.Store(gen)
 		gw.logger.Info("Resynchronized bucket %s", gw.bucketName)
 	}
-	// Runs even without a watcher, so that Stop's handshake still works.
 	go gw.watchLoop()
 	return err
 }
@@ -204,7 +197,7 @@ func (gw *BucketWatcher) Stop() error {
 	<-gw.watcherLoopExited
 
 	if gw.watcher != nil {
-		if err := gw.watcher.Stop(); err != nil {
+		if err := stopWatcher(gw.watcher); err != nil {
 			gw.logger.Error("Failed to stop watcher for bucket %s: %v", gw.bucketName, err)
 		}
 	}
@@ -457,7 +450,16 @@ func (gwm *BucketWatcherManager) CreateRootWatcher(opaStore storage.Store) (*Buc
 	gwm.mu.Lock()
 	gwm.rootWatcher = watcher
 	gwm.mu.Unlock()
+	gwm.wakeMonitor()
 	return watcher, nil
+}
+
+// wakeMonitor makes the monitor look again: a watcher added now may have been
+// loading across an outage it has already dealt with.
+func (gwm *BucketWatcherManager) wakeMonitor() {
+	if gwm.natsClient != nil {
+		gwm.natsClient.notify()
+	}
 }
 
 // stale reports whether any watcher needs a reload.
@@ -608,6 +610,7 @@ func (gwm *BucketWatcherManager) GetOrCreateWatcher(bucketName string, opaStore 
 	// Capacity is now guaranteed available, so this Add never evicts.
 	_ = gwm.watchers.Add(bucketName, watcher)
 	gwm.mu.Unlock()
+	gwm.wakeMonitor()
 
 	if evictedWatcher != nil {
 		gwm.logger.Debug("Added new bucket watcher for %s, evicted LRU watcher", bucketName)

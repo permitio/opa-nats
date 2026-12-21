@@ -56,76 +56,62 @@ func (dt *DataTransformer) NATSKeyToOPAPath(fullKey string, isRoot bool) (storag
 
 // LoadBucketDataBulk loads all keys for a bucket from NATS and stores them in OPA store
 func (dt *DataTransformer) LoadBucketDataBulk(ctx context.Context, bucketName string, natsClient *NATSClient, opaStore storage.Store, isRoot bool) error {
-	_, err := dt.loadBucket(ctx, bucketName, natsClient, opaStore, isRoot, nil)
+	snapshot, err := natsClient.snapshot(ctx, bucketName)
+	if err != nil {
+		return fmt.Errorf("failed to read tenant %s: %w", bucketName, err)
+	}
+	defer func() { _ = stopWatcher(snapshot.watcher) }()
+
+	_, err = dt.applySnapshot(ctx, bucketName, snapshot, natsClient, opaStore, isRoot, nil)
 	return err
 }
 
-// loadBucket writes a tenant's keys to the store and returns the keys it now
-// holds. previous is nil on a first load. On a reload it lists the keys applied
-// before: those no longer in the bucket are removed in the same transaction,
-// and any read error aborts the reload so nothing is removed or left half done.
-func (dt *DataTransformer) loadBucket(ctx context.Context, bucketName string, natsClient *NATSClient, opaStore storage.Store, isRoot bool, previous map[string]bool) (loaded map[string]bool, err error) {
-	dt.logger.Debug("Loading bulk data for bucket: %s", bucketName)
-
+// applySnapshot writes a tenant's snapshot to the store and returns the keys it
+// now holds. On a reload, previous lists the keys applied before; those no
+// longer in the bucket are removed in the same transaction.
+func (dt *DataTransformer) applySnapshot(ctx context.Context, bucketName string, snapshot *tenantSnapshot, natsClient *NATSClient, opaStore storage.Store, isRoot bool, previous map[string]bool) (loaded map[string]bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("panic in loadBucket: %v", r)
-			dt.logger.Error("Panic in loadBucket: %v", r)
+			err = fmt.Errorf("panic in applySnapshot: %v", r)
+			dt.logger.Error("Panic in applySnapshot: %v", r)
 		}
 	}()
 
-	// Open the single muxed bucket (handle is cached) for per-key Get below.
-	kv, err := natsClient.getBucket()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get bucket: %w", err)
-	}
-
-	// List ONLY this tenant's keys via a prefix-filtered watch — never enumerate
-	// the whole muxed bucket. bucketName is the tenant token. Keys are full
-	// muxed keys ("<tenant>.<rest>").
-	keys, err := natsClient.tenantKeys(ctx, bucketName)
-	if err != nil {
-		dt.logger.Error("Failed to list keys for tenant %s: %v", bucketName, err)
-		return nil, fmt.Errorf("failed to list keys for tenant %s: %w", bucketName, err)
-	}
-	listed := make(map[string]bool, len(keys))
-	for _, key := range keys {
-		listed[key] = true
-	}
-	// A key missing from the listing is only removed once Get confirms it.
+	keys := snapshot.keys
+	var removed []string
+	// A key can be gone without a marker (purged markers, an age limit), so
+	// ask for it before removing it.
+	var kv nats.KeyValue
 	for key := range previous {
-		if !listed[key] {
+		if _, live := snapshot.values[key]; live {
+			continue
+		}
+		if snapshot.deleted[key] {
+			removed = append(removed, key)
+			continue
+		}
+		if kv == nil {
+			if kv, err = natsClient.getBucket(); err != nil {
+				return nil, fmt.Errorf("failed to get bucket: %w", err)
+			}
+		}
+		entry, err := kv.Get(key)
+		switch {
+		// Get refuses some keys a watch delivers; the snapshot is complete, so
+		// such a key is gone too.
+		case errors.Is(err, nats.ErrKeyNotFound), errors.Is(err, nats.ErrInvalidKey):
+			removed = append(removed, key)
+		case err != nil:
+			// Stop at the first failure: each one can take a request timeout.
+			return nil, fmt.Errorf("failed to get key '%s' from NATS: %w", key, err)
+		default:
+			snapshot.values[key] = entry.Value()
 			keys = append(keys, key)
 		}
 	}
 
-	// Read everything before opening the write transaction.
 	loaded = make(map[string]bool, len(keys))
-	values := make(map[string]any, len(keys))
-	var removed []string
-	for _, key := range keys {
-		entry, err := kv.Get(key)
-		switch {
-		case errors.Is(err, nats.ErrKeyNotFound):
-			if previous[key] {
-				removed = append(removed, key)
-			}
-			continue
-		case err != nil && previous != nil:
-			return nil, fmt.Errorf("failed to get key '%s' from NATS: %w", key, err)
-		case err != nil:
-			dt.logger.Warn("Failed to load key '%s' for bucket '%s': %v", key, bucketName, err)
-		default:
-			var value any
-			if err := json.Unmarshal(entry.Value(), &value); err != nil {
-				// If JSON unmarshal fails, store as string
-				value = string(entry.Value())
-			}
-			values[key] = value
-		}
-		loaded[key] = true
-	}
-	if len(values) == 0 && len(removed) == 0 {
+	if len(keys) == 0 && len(removed) == 0 {
 		dt.logger.Debug("Tenant %s has no keys to load", bucketName)
 		return loaded, nil
 	}
@@ -147,9 +133,11 @@ func (dt *DataTransformer) loadBucket(ctx context.Context, bucketName string, na
 	}
 	written := 0
 	for _, key := range keys {
-		value, ok := values[key]
-		if !ok {
-			continue
+		loaded[key] = true
+		var value any
+		if err := json.Unmarshal(snapshot.values[key], &value); err != nil {
+			// If JSON unmarshal fails, store as string
+			value = string(snapshot.values[key])
 		}
 		if err := dt.writeKey(ctx, key, value, opaStore, txn, isRoot); err != nil {
 			dt.logger.Warn("Failed to load key '%s' for bucket '%s': %v", key, bucketName, err)
@@ -160,7 +148,7 @@ func (dt *DataTransformer) loadBucket(ctx context.Context, bucketName string, na
 	if err := opaStore.Commit(ctx, txn); err != nil {
 		return nil, fmt.Errorf("failed to commit transaction: %w", err)
 	}
-	dt.logger.Info("Loaded %d of %d keys and removed %d for bucket %s", written, len(values), len(removed), bucketName)
+	dt.logger.Info("Loaded %d of %d keys and removed %d for bucket %s", written, len(keys), len(removed), bucketName)
 	return loaded, nil
 }
 

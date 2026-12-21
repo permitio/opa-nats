@@ -92,7 +92,8 @@ services:
 The first connection has to succeed, or OPA fails to start. After that the plugin
 reconnects forever, waiting `reconnect_wait` between attempts. While it is away,
 OPA keeps answering from the data it already holds. Tenants that aren't loaded
-yet can't be loaded: after 20 seconds those calls fail at once.
+yet can't be loaded: after 20 seconds of disconnection, new calls for them fail
+at once.
 
 After reconnecting, every watched tenant is reloaded, so keys deleted or purged
 in the meantime are removed from the store too.
@@ -102,7 +103,8 @@ until the reload has finished. It shows up in:
 
 - `/health?plugins` (plain `/health` and `/health?bundles` don't include it)
 - the `plugin_status_gauge{name="nats"}` metric, with `status: {prometheus: true}`
-- OPA's status API and status updates
+- OPA's status API (`/v1/status`) and status updates, when OPA's `status`
+  plugin is configured
 
 The status describes the connection to `server_url` only. It doesn't see a
 broken link between that server and others, such as a leafnode connection.

@@ -66,6 +66,7 @@ type proxy struct {
 	mu          sync.Mutex
 	down        bool
 	rejectAuths int
+	stallLeft   int // bytes still forwarded to clients; negative is no limit
 	clients     map[net.Conn]bool
 }
 
@@ -73,7 +74,7 @@ func newProxy(t *testing.T, target string) *proxy {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	p := &proxy{listener: l, target: target, clients: map[net.Conn]bool{}}
+	p := &proxy{listener: l, target: target, stallLeft: -1, clients: map[net.Conn]bool{}}
 	t.Cleanup(func() {
 		_ = l.Close()
 		p.setDown(true)
@@ -124,8 +125,38 @@ func (p *proxy) serve(client net.Conn) {
 		delete(p.clients, client)
 		p.mu.Unlock()
 	}()
-	_, _ = io.Copy(client, server)
+	p.forward(client, server)
 	_ = client.Close()
+}
+
+// forward copies server traffic to the client, silently dropping it once a
+// stall limit is used up.
+func (p *proxy) forward(client io.Writer, server io.Reader) {
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := server.Read(buf)
+		p.mu.Lock()
+		pass := n
+		if p.stallLeft >= 0 {
+			pass = min(n, p.stallLeft)
+			p.stallLeft -= pass
+		}
+		p.mu.Unlock()
+		if pass > 0 {
+			if _, err := client.Write(buf[:pass]); err != nil {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (p *proxy) stallAfter(bytes int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stallLeft = bytes
 }
 
 func (p *proxy) setDown(down bool) {
@@ -399,13 +430,13 @@ func TestWatcher_ReplacedWhenItsSubscriptionEnds(t *testing.T) {
 	e.waitState(t, plugins.StateOK)
 }
 
-// Queries often have no deadline, and the client now reconnects forever.
-func TestTenantKeys_ReturnsDuringOutage(t *testing.T) {
-	previous := listTimeout
-	listTimeout = 2 * time.Second
-	t.Cleanup(func() { listTimeout = previous })
-
+// Queries often have no deadline, and the client now reconnects forever. A
+// read must not wait for the server once per key either.
+func TestSnapshot_ReturnsDuringOutage(t *testing.T) {
 	e := newEnv(t)
+	for i := range 20 {
+		e.put(t, fmt.Sprintf("t2.key%d", i), `"v"`)
+	}
 	e.start(t, nil)
 	e.watch(t, "t1") // caches the bucket handle
 	client := e.plugin.bucketDataManager.natsClient
@@ -417,24 +448,116 @@ func TestTenantKeys_ReturnsDuringOutage(t *testing.T) {
 		done := make(chan error, 1)
 		start := time.Now()
 		go func() {
-			_, err := client.tenantKeys(context.Background(), "t2")
+			_, err := client.snapshot(context.Background(), "t2")
 			done <- err
 		}()
 		select {
 		case err := <-done:
 			require.Error(t, err)
-		case <-time.After(10 * time.Second):
-			t.Fatal("tenantKeys blocked")
+		case <-time.After(15 * time.Second):
+			t.Fatal("snapshot blocked")
 		}
 		return time.Since(start)
 	}
 
-	elapsed() // a short outage: bounded by listTimeout
+	elapsed() // a short outage: bounded by the request timeout
 
 	client.mu.Lock()
 	client.downSince = time.Now().Add(-time.Minute)
 	client.mu.Unlock()
 	assert.Less(t, elapsed(), time.Second, "a long outage fails at once")
+}
+
+// The client library reports the initial values as done after a few seconds of
+// silence, whether or not they all arrived.
+func TestSnapshot_FailsWhenDeliveryStalls(t *testing.T) {
+	e := newEnv(t)
+	value := strings.Repeat("v", 4096)
+	for i := range 2000 {
+		e.put(t, fmt.Sprintf("t1.key%d", i), value)
+	}
+	e.start(t, nil)
+	client := e.plugin.bucketDataManager.natsClient
+
+	e.proxy.stallAfter(1 << 20)
+	snapshot, err := client.snapshot(context.Background(), "t1")
+	if err == nil {
+		t.Fatalf("got %d of 2000 keys without an error", len(snapshot.keys))
+	}
+}
+
+// Keys the server accepts but Get refuses must not hold up a reload.
+func TestReconnect_ReloadsKeysThatGetRefuses(t *testing.T) {
+	e := newEnv(t)
+	_, err := e.js.Publish("$KV."+e.bucket+".t1.user:1", []byte(`"old"`))
+	require.NoError(t, err)
+	_, err = e.js.Publish("$KV."+e.bucket+".t1.gone:1", []byte(`"old"`))
+	require.NoError(t, err)
+	e.start(t, nil)
+	e.watch(t, "t1")
+	e.waitValue(t, "/nats/kv/t1/user:1", "old")
+
+	e.proxy.setDown(true)
+	e.waitState(t, plugins.StateErr)
+	e.put(t, "t1.other", `"new"`)
+	stream, err := e.js.StreamInfo("KV_" + e.bucket)
+	require.NoError(t, err)
+	require.NoError(t, e.js.PurgeStream(stream.Config.Name,
+		&nats.StreamPurgeRequest{Subject: "$KV." + e.bucket + ".t1.gone:1"}))
+	e.proxy.setDown(false)
+
+	e.waitState(t, plugins.StateOK)
+	e.waitValue(t, "/nats/kv/t1/other", "new")
+	e.waitValue(t, "/nats/kv/t1/user:1", "old")
+	_, ok := e.read("/nats/kv/t1/gone:1")
+	assert.False(t, ok)
+}
+
+// A removal that can't be confirmed must leave the data as it was.
+func TestApplySnapshot_KeepsDataWhenRemovalCannotBeConfirmed(t *testing.T) {
+	e := newEnv(t)
+	e.put(t, "t1.a", `"old"`)
+	e.start(t, nil)
+	w := e.watch(t, "t1")
+	client := e.plugin.bucketDataManager.natsClient
+	require.NoError(t, e.js.DeleteKeyValue(e.bucket))
+
+	empty := &tenantSnapshot{values: map[string][]byte{}}
+	_, err := w.dataTransformer.applySnapshot(context.Background(), "t1", empty, client,
+		e.manager.Store, false, map[string]bool{"t1.a": true})
+
+	require.Error(t, err)
+	value, _ := e.read("/nats/kv/t1/a")
+	assert.Equal(t, "old", value)
+}
+
+func TestReconnect_DetectsSilentLink(t *testing.T) {
+	previous := pingInterval
+	pingInterval = 100 * time.Millisecond
+	t.Cleanup(func() { pingInterval = previous })
+
+	e := newEnv(t)
+	e.start(t, nil)
+
+	e.proxy.stallAfter(0)
+	e.waitState(t, plugins.StateErr)
+}
+
+func TestReconfigure_KeepsTheRootTenantUpdated(t *testing.T) {
+	e := newEnv(t)
+	e.put(t, "root.a", `"old"`)
+	e.start(t, map[string]any{"root_tenant": "root"})
+
+	config, err := NewPluginFactory().Validate(e.manager, e.config(t, map[string]any{"root_tenant": "root"}))
+	require.NoError(t, err)
+	old := e.plugin.bucketDataManager.natsClient.connection()
+	e.plugin.Reconfigure(context.Background(), config)
+	assert.True(t, old.IsClosed(), "the old connection is closed")
+
+	e.put(t, "root.a", `"new"`)
+	e.waitValue(t, "/a", "new")
+	e.proxy.setDown(true)
+	e.waitState(t, plugins.StateErr)
 }
 
 func TestValidate_ClosesItsConnection(t *testing.T) {

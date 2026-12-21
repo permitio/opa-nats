@@ -185,29 +185,18 @@ func (f *PluginFactory) loadTenantAsGJSON(ctx context.Context, tenant string) (*
 		return nil, fmt.Errorf("bucket data manager not available")
 	}
 
-	// List ONLY this tenant's keys (filtered watch) — never enumerate the bucket.
-	keys, err := bdm.natsClient.tenantKeys(ctx, tenant)
+	// Read ONLY this tenant's slice (filtered watch) — never enumerate the bucket.
+	snapshot, err := bdm.natsClient.snapshot(ctx, tenant)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list keys for tenant %s: %w", tenant, err)
+		return nil, fmt.Errorf("failed to read tenant %s: %w", tenant, err)
 	}
-	if len(keys) == 0 {
+	_ = stopWatcher(snapshot.watcher)
+	if len(snapshot.keys) == 0 {
 		return &gjson.Result{Type: gjson.Null}, nil
 	}
 
-	kv, err := bdm.natsClient.getBucket()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get bucket: %w", err)
-	}
-
-	jsonBytes := buildTenantJSON(tenant, keys, func(key string) []byte {
-		entry, err := kv.Get(key)
-		if err != nil {
-			// Return nil so buildTenantJSON omits the key instead of writing an
-			// explicit null on a transient Get error.
-			bdm.logger.Warn("Skipping key %s for tenant %s: get failed: %v", key, tenant, err)
-			return nil
-		}
-		return entry.Value()
+	jsonBytes := buildTenantJSON(tenant, snapshot.keys, func(key string) []byte {
+		return snapshot.values[key]
 	})
 
 	gjsonResult := gjson.ParseBytes(jsonBytes)
@@ -471,6 +460,15 @@ func (p *Plugin) Reconfigure(ctx context.Context, config any) {
 
 	p.bucketDataManager.natsClient.Close()
 	p.bucketDataManager = bucketDataManager
+
+	// As in Start: the new manager has no root watcher yet.
+	if newConfig.RootTenant != "" {
+		if err := bucketDataManager.EnsureBucketLoaded(ctx, newConfig.RootTenant, p.manager.Store, true); err != nil {
+			p.logger.Error("Failed to load root tenant during reconfiguration: %v", err)
+			p.reportStatus(&plugins.Status{State: plugins.StateErr, Message: "reconfiguration failed"})
+			return
+		}
+	}
 	p.bucketDataManager.monitor(p.reportStatus)
 
 	p.logger.Info("NATS K/V data injection plugin reconfigured successfully")

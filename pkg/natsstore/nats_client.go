@@ -1,7 +1,6 @@
 package natsstore
 
 import (
-	"context"
 	"crypto/tls"
 	"fmt"
 	"strings"
@@ -39,9 +38,8 @@ type NATSClient struct {
 // reads that need the server fail immediately instead.
 const failFastAfter = 20 * time.Second
 
-// listTimeout bounds a key listing, which would otherwise wait forever on a
-// caller without a deadline while the server is away. A variable for tests.
-var listTimeout = 30 * time.Second
+// pingInterval is a variable for tests.
+var pingInterval = 10 * time.Second
 
 // NewNATSClient creates a new NATS client with the given configuration.
 func NewNATSClient(config *Config, logger logging.Logger) (*NATSClient, error) {
@@ -101,6 +99,10 @@ func (nc *NATSClient) connect() error {
 		nats.MaxReconnects(-1),
 		nats.IgnoreAuthErrorAbort(),
 		nats.ReconnectWait(time.Duration(nc.config.ReconnectWait)),
+		// Notice a link that went silent in under a minute, not the default
+		// several, so the status doesn't stay OK over data that stopped updating.
+		nats.PingInterval(pingInterval),
+		nats.MaxPingsOutstanding(3),
 	}
 
 	// Add authentication options
@@ -267,51 +269,4 @@ func validateTenant(tenant string) error {
 				"(no '.', '*', '>', or whitespace)", tenant)
 	}
 	return nil
-}
-
-// tenantKeys lists the current keys belonging to one tenant ("<tenant>.*")
-// WITHOUT enumerating the whole muxed bucket. It uses a single-filter watch
-// drained to the initial-values marker, so the work is O(tenant), not O(all
-// tenants). The returned keys are full muxed keys ("<tenant>.<rest>").
-//
-// It binds the watch to ctx and selects on ctx.Done() so a stall cannot block a
-// Rego query / plugin Start indefinitely. A channel close BEFORE the nil
-// initial-values marker (e.g. a connection drop) is treated as an error rather
-// than silently returning a truncated key set — partial tenant data in an authz
-// plugin can flip allow/deny.
-func (nc *NATSClient) tenantKeys(ctx context.Context, tenant string) ([]string, error) {
-	if err := validateTenant(tenant); err != nil {
-		return nil, err
-	}
-	if nc.longDisconnected() {
-		return nil, fmt.Errorf("failed to list keys for tenant %s: disconnected from NATS", tenant)
-	}
-	kv, err := nc.getBucket()
-	if err != nil {
-		return nil, err
-	}
-	ctx, cancel := context.WithTimeout(ctx, listTimeout)
-	defer cancel()
-	w, err := kv.Watch(tenant+".>", nats.IgnoreDeletes(), nats.MetaOnly(), nats.Context(ctx))
-	if err != nil {
-		return nil, fmt.Errorf("failed to list keys for tenant %s: %w", tenant, err)
-	}
-	defer func() { _ = w.Stop() }()
-
-	var keys []string
-	for {
-		select {
-		case entry, ok := <-w.Updates():
-			if !ok {
-				return nil, fmt.Errorf(
-					"watch for tenant %s closed before initial values completed", tenant)
-			}
-			if entry == nil { // initial values delivered
-				return keys, nil
-			}
-			keys = append(keys, entry.Key())
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
 }
