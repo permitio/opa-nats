@@ -1,26 +1,19 @@
 {
-    // Use IntelliSense to learn about possible attributes.
-    // Hover to view descriptions of existing attributes.
-    // For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387
-    "version": "0.2.0",
-    "configurations": [
-        {
-            "name": "OPA Run Server",
-            "type": "go",
-            "request": "launch",
-            "mode": "auto",
-            "program": "${workspaceFolder}/cmd/opa-nats/main.go",
-            "args": [
-                "run",
-                "--server",
-                "--config-file",
-                "${workspaceFolder}/examples/opa-nats/config.yaml",
-                "--log-format",
-                "text",
-                "--log-level",
-                "debug",
-                "${workspaceFolder}/examples/opa-nats/rego"
-            ]
-        }
-    ]
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Run OPA with local JetStream",
+      "type": "go",
+      "request": "launch",
+      "mode": "debug",
+      "program": "${workspaceFolder}/cmd/opa-nats",
+      "args": [
+        "run",
+        "--server",
+        "--addr=127.0.0.1:8181",
+        "--config-file=${workspaceFolder}/examples/opa-nats/config.yaml",
+        "${workspaceFolder}/examples/opa-nats/rego"
+      ]
+    }
+  ]
 }

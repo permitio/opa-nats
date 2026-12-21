@@ -147,6 +147,7 @@ func TestDataTransformer_createNestedStructure_Comprehensive(t *testing.T) {
 
 func TestPluginFactory_Validate_EdgeCases(t *testing.T) {
 	factory := NewPluginFactory()
+	url := startJetStream(t).ClientURL()
 	manager := &plugins.Manager{
 		Store: inmem.New(),
 	}
@@ -160,7 +161,7 @@ func TestPluginFactory_Validate_EdgeCases(t *testing.T) {
 		{
 			name: "valid minimal config",
 			configData: map[string]interface{}{
-				"server_url": "nats://localhost:4222",
+				"server_url": url,
 				"bucket":     "DATA",
 			},
 			expectError: false,
@@ -181,7 +182,7 @@ func TestPluginFactory_Validate_EdgeCases(t *testing.T) {
 		{
 			name: "config with all fields",
 			configData: map[string]interface{}{
-				"server_url":             "nats://test:4222",
+				"server_url":             url,
 				"ttl":                    "5m",
 				"refresh_interval":       "10s",
 				"max_reconnect_attempts": 5,
@@ -209,11 +210,7 @@ func TestPluginFactory_Validate_EdgeCases(t *testing.T) {
 					assert.Contains(t, err.Error(), tt.errorMsg)
 				}
 			} else {
-				if err != nil {
-					t.Logf("Unexpected error: %v", err)
-					// Skip network-related errors in test environment
-					return
-				}
+				require.NoError(t, err)
 				assert.NotNil(t, validatedConfig)
 
 				config, ok := validatedConfig.(*Config)
@@ -281,8 +278,16 @@ func TestPluginFactory_applyDefaults_Comprehensive(t *testing.T) {
 }
 
 func TestMockStore_PolicyOperations_Comprehensive(t *testing.T) {
-	// Skip this test since MockStore policy operations are incomplete
-	t.Skip("MockStore policy operations not fully implemented")
+	store := NewMockStore()
+	ctx := t.Context()
+	txn, err := store.NewTransaction(ctx)
+	require.NoError(t, err)
+	defer store.Abort(ctx, txn)
+	ids, err := store.ListPolicies(ctx, txn)
+	require.NoError(t, err)
+	assert.Empty(t, ids)
+	_, err = store.GetPolicy(ctx, txn, "missing")
+	assert.True(t, storage.IsNotFound(err))
 }
 
 func TestMockStore_WriteOperations_Comprehensive(t *testing.T) {
@@ -374,8 +379,8 @@ func TestMockStore_TransactionOperations(t *testing.T) {
 	assert.NoError(t, err)
 
 	// Test operations on committed transactions (should still work with mock)
-	store.Close(ctx, txn1)
-	store.Close(ctx, txn2)
+	assert.NoError(t, store.Close(ctx, txn1))
+	assert.NoError(t, store.Close(ctx, txn2))
 }
 
 func TestBucketWatcherManager_withCache_EdgeCases(t *testing.T) {
@@ -462,7 +467,7 @@ func TestConfig_UnmarshalJSON_ErrorCases(t *testing.T) {
 	}
 }
 
-// Test pathToKey with edge cases
+// Test pathToKey with edge cases.
 func TestPathToKey_EdgeCases(t *testing.T) {
 	tests := []struct {
 		name     string

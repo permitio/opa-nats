@@ -1,0 +1,6 @@
+[files]
+extend-exclude = ["go.sum", "pnpm-lock.yaml"]
+
+[default.extend-words]
+# OPA uses ND for the non-deterministic builtin cache.
+ND = "ND"

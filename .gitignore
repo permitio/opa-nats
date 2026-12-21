@@ -1,5 +1,50 @@
-# build artifacts (compiled binaries)
-# `go build -o opa ./cmd/opa-nats` (Dockerfile, README) -> opa
-# bare `go build ./cmd/opa-nats`                          -> opa-nats
+# Standalone binaries and Go tests
 /opa
 /opa-nats
+/bin/
+/dist/
+*.test
+*.out
+coverage.*
+*.prof
+*.pprof
+go.work
+go.work.sum
+
+# Local JetStream state and runtime dumps
+/jetstream/
+/nats-data/
+*.log
+
+# Tooling and editor state
+.cache/
+node_modules/
+.pnpm-store/
+.github/scripts/slack-previews/
+.idea/
+.DS_Store
+.vscode/*
+!.vscode/launch.json
+
+# Local configuration, authentication and TLS material
+.env*
+!.env.example
+*.creds
+*.nkey
+*.nk
+*.seed
+*.jwt
+*.pem
+*.crt
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.kubeconfig
+*.tfstate*
+.netrc
+.npmrc
+.pypirc
+credentials*
+**/secrets/

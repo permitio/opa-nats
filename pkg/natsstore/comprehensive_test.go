@@ -343,7 +343,7 @@ func TestMockStore_Comprehensive(t *testing.T) {
 	// store.Unregister doesn't exist in our mock or we need a proper handle
 
 	// Test Close
-	store.Close(ctx, txn)
+	assert.NoError(t, store.Close(ctx, txn))
 
 	// Test Truncate with empty iterator
 	// This needs proper parameters, but let's skip for now since it's complex

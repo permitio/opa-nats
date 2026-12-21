@@ -8,25 +8,25 @@ import (
 	"github.com/open-policy-agent/opa/v1/storage"
 )
 
-// MockStore is a naive in-memory store implementation for testing
+// MockStore is a naive in-memory store implementation for testing.
 type MockStore struct {
 	mu   sync.RWMutex
 	data map[string]interface{}
 }
 
-// NewMockStore creates a new mock store
+// NewMockStore creates a new mock store.
 func NewMockStore() *MockStore {
 	return &MockStore{
 		data: make(map[string]interface{}),
 	}
 }
 
-// NewTransaction creates a new transaction
+// NewTransaction creates a new transaction.
 func (m *MockStore) NewTransaction(_ context.Context, _ ...storage.TransactionParams) (storage.Transaction, error) {
 	return &MockTransaction{store: m}, nil
 }
 
-// Read reads data from the store
+// Read reads data from the store.
 func (m *MockStore) Read(_ context.Context, _ storage.Transaction, path storage.Path) (interface{}, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -42,7 +42,7 @@ func (m *MockStore) Read(_ context.Context, _ storage.Transaction, path storage.
 	}
 }
 
-// Write writes data to the store
+// Write writes data to the store.
 func (m *MockStore) Write(_ context.Context, _ storage.Transaction, op storage.PatchOp, path storage.Path, value interface{}) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -61,12 +61,12 @@ func (m *MockStore) Write(_ context.Context, _ storage.Transaction, op storage.P
 	return nil
 }
 
-// ListPolicies lists all policies (returns empty for mock)
+// ListPolicies lists all policies (returns empty for mock).
 func (m *MockStore) ListPolicies(_ context.Context, _ storage.Transaction) ([]string, error) {
 	return []string{}, nil
 }
 
-// GetPolicy gets a policy by ID (returns empty for mock)
+// GetPolicy gets a policy by ID (returns empty for mock).
 func (m *MockStore) GetPolicy(_ context.Context, _ storage.Transaction, id string) ([]byte, error) {
 	return nil, &storage.Error{
 		Code:    storage.NotFoundErr,
@@ -74,55 +74,55 @@ func (m *MockStore) GetPolicy(_ context.Context, _ storage.Transaction, id strin
 	}
 }
 
-// UpsertPolicy inserts or updates a policy (no-op for mock)
+// UpsertPolicy inserts or updates a policy (no-op for mock).
 func (m *MockStore) UpsertPolicy(_ context.Context, _ storage.Transaction, _ string, _ []byte) error {
 	return nil
 }
 
-// DeletePolicy deletes a policy (no-op for mock)
+// DeletePolicy deletes a policy (no-op for mock).
 func (m *MockStore) DeletePolicy(_ context.Context, _ storage.Transaction, _ string) error {
 	return nil
 }
 
-// Register registers a trigger (no-op for mock)
+// Register registers a trigger (no-op for mock).
 func (m *MockStore) Register(_ context.Context, _ storage.Transaction, _ storage.TriggerConfig) (storage.TriggerHandle, error) {
 	return nil, nil
 }
 
-// Unregister unregisters a trigger (no-op for mock)
+// Unregister unregisters a trigger (no-op for mock).
 func (m *MockStore) Unregister(_ context.Context, _ storage.Transaction, _ storage.TriggerHandle) {
 }
 
-// Commit commits a transaction (no-op for mock)
+// Commit commits a transaction (no-op for mock).
 func (m *MockStore) Commit(_ context.Context, _ storage.Transaction) error {
 	return nil
 }
 
-// Abort aborts a transaction (no-op for mock)
+// Abort aborts a transaction (no-op for mock).
 func (m *MockStore) Abort(_ context.Context, _ storage.Transaction) {
 }
 
-// Close closes the store (no-op for mock)
+// Close closes the store (no-op for mock).
 func (m *MockStore) Close(_ context.Context, _ storage.Transaction) error {
 	return nil
 }
 
-// Truncate truncates the store (no-op for mock)
+// Truncate truncates the store (no-op for mock).
 func (m *MockStore) Truncate(_ context.Context, _ storage.Transaction, _ storage.TransactionParams, _ storage.Iterator) error {
 	return nil
 }
 
-// MockTransaction is a naive transaction implementation for testing
+// MockTransaction is a naive transaction implementation for testing.
 type MockTransaction struct {
 	store *MockStore
 }
 
-// ID returns the transaction ID
+// ID returns the transaction ID.
 func (t *MockTransaction) ID() uint64 {
 	return 1
 }
 
-// Helper function to convert path to string key
+// Helper function to convert path to string key.
 func pathToKey(path storage.Path) string {
 	if len(path) == 0 {
 		return ""
@@ -138,7 +138,7 @@ func pathToKey(path storage.Path) string {
 	return result
 }
 
-// GetData returns all data in the store (helper for testing)
+// GetData returns all data in the store (helper for testing).
 func (m *MockStore) GetData() map[string]interface{} {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -150,7 +150,7 @@ func (m *MockStore) GetData() map[string]interface{} {
 	return result
 }
 
-// SetData sets data in the store (helper for testing)
+// SetData sets data in the store (helper for testing).
 func (m *MockStore) SetData(data map[string]interface{}) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -161,7 +161,7 @@ func (m *MockStore) SetData(data map[string]interface{}) {
 	}
 }
 
-// Clear clears all data in the store (helper for testing)
+// Clear clears all data in the store (helper for testing).
 func (m *MockStore) Clear() {
 	m.mu.Lock()
 	defer m.mu.Unlock()

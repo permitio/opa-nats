@@ -11,7 +11,7 @@ import (
 	"github.com/open-policy-agent/opa/v1/logging"
 )
 
-// MockNATSClient is a mock implementation of NATS client for testing
+// MockNATSClient is a mock implementation of NATS client for testing.
 type MockNATSClient struct {
 	mu        sync.RWMutex
 	data      map[string]interface{}
@@ -24,7 +24,7 @@ type MockNATSClient struct {
 	onUpdate  func(key string, value interface{})
 }
 
-// NewMockNATSClient creates a new mock NATS client
+// NewMockNATSClient creates a new mock NATS client.
 func NewMockNATSClient(logger logging.Logger) *MockNATSClient {
 	return &MockNATSClient{
 		data:   make(map[string]interface{}),
@@ -32,7 +32,7 @@ func NewMockNATSClient(logger logging.Logger) *MockNATSClient {
 	}
 }
 
-// Start starts the mock NATS client
+// Start starts the mock NATS client.
 func (m *MockNATSClient) Start(_ context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -45,7 +45,7 @@ func (m *MockNATSClient) Start(_ context.Context) error {
 	return nil
 }
 
-// Stop stops the mock NATS client
+// Stop stops the mock NATS client.
 func (m *MockNATSClient) Stop(_ context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -54,7 +54,7 @@ func (m *MockNATSClient) Stop(_ context.Context) error {
 	return nil
 }
 
-// Get retrieves a value from the mock store
+// Get retrieves a value from the mock store.
 func (m *MockNATSClient) Get(path []string) (interface{}, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -71,7 +71,7 @@ func (m *MockNATSClient) Get(path []string) (interface{}, error) {
 	return nil, errors.New("key not found")
 }
 
-// Put stores a value in the mock store
+// Put stores a value in the mock store.
 func (m *MockNATSClient) Put(path []string, value interface{}) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -91,7 +91,7 @@ func (m *MockNATSClient) Put(path []string, value interface{}) error {
 	return nil
 }
 
-// Delete removes a value from the mock store
+// Delete removes a value from the mock store.
 func (m *MockNATSClient) Delete(path []string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -106,14 +106,14 @@ func (m *MockNATSClient) Delete(path []string) error {
 	return nil
 }
 
-// IsStarted returns whether the client is started
+// IsStarted returns whether the client is started.
 func (m *MockNATSClient) IsStarted() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.started
 }
 
-// Helper methods for testing
+// Helper methods for testing.
 func (m *MockNATSClient) SetData(data map[string]interface{}) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -148,7 +148,7 @@ func (m *MockNATSClient) SetUpdateCallback(callback func(key string, value inter
 	m.onUpdate = callback
 }
 
-// Helper function to convert path to string key
+// Helper function to convert path to string key.
 func pathToStringKey(path []string) string {
 	if len(path) == 0 {
 		return ""
@@ -164,7 +164,7 @@ func pathToStringKey(path []string) string {
 	return result
 }
 
-// Test the actual NATSClient interface compliance
+// Test the actual NATSClient interface compliance.
 func TestNATSClientInterface(t *testing.T) {
 	logger := logging.Get()
 
@@ -468,7 +468,7 @@ func TestMockNATSClient_ConcurrentAccess(t *testing.T) {
 	}
 }
 
-// Benchmark tests
+// Benchmark tests.
 func BenchmarkMockNATSClient_Put(b *testing.B) {
 	logger := logging.Get()
 	client := NewMockNATSClient(logger)
@@ -525,7 +525,7 @@ func BenchmarkMockNATSClient_Get(b *testing.B) {
 	}
 }
 
-// MockLogger implements the logging.Logger interface for testing
+// MockLogger implements the logging.Logger interface for testing.
 type MockLogger struct{}
 
 func (m *MockLogger) Debug(_ string, _ ...any)                   {}

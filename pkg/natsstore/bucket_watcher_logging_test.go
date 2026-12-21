@@ -1,7 +1,6 @@
 package natsstore
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -94,16 +93,13 @@ func newLoggingTestWatcher(t *testing.T, bucket string, isRoot bool) (*BucketWat
 	transformer, err := NewDataTransformer(logger)
 	require.NoError(t, err)
 	store := inmem.New()
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
 
 	return &BucketWatcher{
 		bucketName:        bucket,
 		dataTransformer:   transformer,
 		opaStore:          store,
 		logger:            logger,
-		ctx:               ctx,
-		cancel:            cancel,
+		ctx:               t.Context(),
 		isRoot:            isRoot,
 		stopReq:           make(chan struct{}),
 		watcherLoopExited: make(chan struct{}),

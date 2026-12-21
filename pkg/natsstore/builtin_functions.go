@@ -8,7 +8,7 @@ import (
 	"github.com/open-policy-agent/opa/v1/storage"
 )
 
-// BucketDataManager manages bucket data loading and injection into OPA store
+// BucketDataManager manages bucket data loading and injection into OPA store.
 type BucketDataManager struct {
 	natsClient      *NATSClient
 	watcherManager  *BucketWatcherManager
@@ -18,7 +18,7 @@ type BucketDataManager struct {
 	started         bool
 }
 
-// NewBucketDataManager creates a new bucket data manager
+// NewBucketDataManager creates a new bucket data manager.
 func NewBucketDataManager(config *Config, logger logging.Logger) (*BucketDataManager, error) {
 	// Create NATS client
 	natsClient, err := NewNATSClient(config, logger)
@@ -29,12 +29,14 @@ func NewBucketDataManager(config *Config, logger logging.Logger) (*BucketDataMan
 	// Create bucket watcher manager
 	watcherManager, err := NewBucketWatcherManager(natsClient, config.MaxBucketsWatchers, logger, config)
 	if err != nil {
+		natsClient.conn.Close()
 		return nil, fmt.Errorf("failed to create bucket watcher manager: %w", err)
 	}
 
 	// Create data transformer
 	dataTransformer, err := NewDataTransformer(logger)
 	if err != nil {
+		natsClient.conn.Close()
 		return nil, fmt.Errorf("failed to create data transformer: %w", err)
 	}
 
@@ -47,7 +49,7 @@ func NewBucketDataManager(config *Config, logger logging.Logger) (*BucketDataMan
 	}, nil
 }
 
-// Start initializes the bucket data manager
+// Start initializes the bucket data manager.
 func (gdm *BucketDataManager) Start(_ context.Context) error {
 	if gdm.started {
 		return nil
@@ -59,8 +61,10 @@ func (gdm *BucketDataManager) Start(_ context.Context) error {
 	return nil
 }
 
-// Stop shuts down the bucket data manager
+// Stop shuts down the bucket data manager.
 func (gdm *BucketDataManager) Stop(_ context.Context) error {
+	// NewBucketDataManager opens its connection before Start, including on startup failures.
+	defer gdm.natsClient.conn.Close()
 	if !gdm.started {
 		return nil
 	}
@@ -69,13 +73,12 @@ func (gdm *BucketDataManager) Stop(_ context.Context) error {
 		gdm.logger.Error("Error stopping bucket watcher manager: %v", err)
 	}
 
-	// NATS client doesn't have Stop method - connection is managed via config
 	gdm.started = false
 	gdm.logger.Info("Bucket data manager stopped")
 	return nil
 }
 
-// EnsureBucketLoaded ensures a bucket is watched and all data is loaded into OPA store
+// EnsureBucketLoaded ensures a bucket is watched and all data is loaded into OPA store.
 func (gdm *BucketDataManager) EnsureBucketLoaded(ctx context.Context, bucketName string, opaStore storage.Store, isRoot bool) error {
 	gdm.logger.Debug("Ensuring bucket %s is loaded into OPA store", bucketName)
 

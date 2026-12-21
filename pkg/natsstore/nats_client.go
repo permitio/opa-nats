@@ -44,8 +44,8 @@ func NewNATSClient(config *Config, logger logging.Logger) (*NATSClient, error) {
 // connect establishes connection to NATS and sets up K/V store.
 func (nc *NATSClient) connect() error {
 	opts := []nats.Option{
-		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
-			nc.logger.Warn("NATS disconnected: %v", err)
+		nats.DisconnectErrHandler(func(_ *nats.Conn, _ error) {
+			nc.logger.Warn("NATS disconnected")
 			nc.setConnected(false)
 		}),
 		nats.ReconnectHandler(func(_ *nats.Conn) {
@@ -77,28 +77,30 @@ func (nc *NATSClient) connect() error {
 	}
 
 	// Add TLS options
-	if nc.config.TLSCert != "" && nc.config.TLSKey != "" {
+	if nc.config.TLSCert != "" || nc.config.TLSKey != "" {
 		cert, err := tls.LoadX509KeyPair(nc.config.TLSCert, nc.config.TLSKey)
 		if err != nil {
-			return fmt.Errorf("failed to load TLS certificate: %w", err)
+			return fmt.Errorf("failed to load TLS client certificate and key, check tls_cert and tls_key")
 		}
 
 		tlsConfig := &tls.Config{
-			Certificates:       []tls.Certificate{cert},
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS12,
+			// #nosec G402 -- Preserve the existing explicit mTLS opt-in. Verification defaults on.
 			InsecureSkipVerify: nc.config.TLSInsecure,
 		}
 
-		if nc.config.TLSCACert != "" {
-			opts = append(opts, nats.RootCAs(nc.config.TLSCACert))
-		}
-
 		opts = append(opts, nats.Secure(tlsConfig))
+	}
+	if nc.config.TLSCACert != "" {
+		opts = append(opts, nats.RootCAs(nc.config.TLSCACert))
 	}
 
 	// Connect to NATS
 	conn, err := nats.Connect(nc.config.ServerURL, opts...)
 	if err != nil {
-		return fmt.Errorf("failed to connect to NATS server: %w", err)
+		// URL parse and authentication errors can echo embedded userinfo or credentials.
+		return fmt.Errorf("check server_url, TLS settings and NATS credentials")
 	}
 
 	// Create JetStream context, scoped to the configured domain when set
@@ -118,7 +120,6 @@ func (nc *NATSClient) connect() error {
 	nc.js = js
 	nc.setConnected(true)
 
-	nc.logger.Info("Connected to NATS at %s", nc.config.ServerURL)
 	return nil
 }
 

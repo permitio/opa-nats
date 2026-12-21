@@ -11,7 +11,3 @@ plugins:
     reconnect_wait: "2s"
     max_bucket_watchers: 1
     root_tenant: "permit-groups-default"
-
-services:
-  authz:
-    url: http://0.0.0.0:8181

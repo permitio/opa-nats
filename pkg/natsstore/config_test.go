@@ -157,6 +157,18 @@ func TestConfig_Validate(t *testing.T) {
 			errorMsg:    "server_url is required",
 		},
 		{
+			name:        "root tenant cannot span tenant boundaries",
+			config:      &Config{ServerURL: "nats://localhost", Bucket: "DATA", RootTenant: "t.*"},
+			expectError: true,
+			errorMsg:    "invalid root_tenant",
+		},
+		{
+			name:        "negative watcher limit",
+			config:      &Config{ServerURL: "nats://localhost", Bucket: "DATA", MaxBucketsWatchers: -1},
+			expectError: true,
+			errorMsg:    "max_bucket_watchers",
+		},
+		{
 			name: "missing bucket - single muxed bucket is required",
 			config: &Config{
 				ServerURL: "nats://localhost:4222",
@@ -233,6 +245,7 @@ func TestConfig_JSONMarshaling(t *testing.T) {
 	}
 
 	// Marshal to JSON
+	// #nosec G117 -- Test fixture sets no credentials. Only the local round trip is tested.
 	data, err := json.Marshal(config)
 	require.NoError(t, err)
 
