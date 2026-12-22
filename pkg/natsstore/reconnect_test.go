@@ -255,23 +255,30 @@ func TestWatchReopensAfterItEnds(t *testing.T) {
 	p.waitForState(t, plugins.StateOK)
 }
 
+// watchGoroutines counts the calls that a watcher, or nats.go for its watch, has on any stack.
+func watchGoroutines() int {
+	stacks := make([]byte, 4<<20)
+	text := string(stacks[:runtime.Stack(stacks, true)])
+	return strings.Count(text, "natsstore.(*BucketWatcher)") + strings.Count(text, "(*js).subscribe")
+}
+
 func TestStopWhileWatchIsRetrying(t *testing.T) {
-	watcherGoroutines := func() int {
-		stacks := make([]byte, 4<<20)
-		return strings.Count(string(stacks[:runtime.Stack(stacks, true)]), "natsstore.(*BucketWatcher)")
-	}
-	before := watcherGoroutines()
+	before := watchGoroutines()
 	srv := startJetStream(t)
 	js, kv := openBucket(t, srv)
 	putString(t, kv, "a.role", "old")
 	p := startPlugin(t, srv, nil)
 	require.NoError(t, js.DeleteKeyValue("DATA"))
 	p.waitForWatchesToEnd(t)
+	reopening := p.plugin.bucketDataManager.natsClient.reopening
+	require.Eventually(t, func() bool { return len(reopening) == 1 }, time.Second, time.Millisecond)
+	assert.Never(t, func() bool { return len(reopening) == 0 }, time.Second, 5*time.Millisecond,
+		"a watcher that failed keeps its turn while it pauses")
 
 	start := time.Now()
 	p.plugin.Stop(t.Context())
 	assert.Less(t, time.Since(start), time.Second)
-	require.Eventually(t, func() bool { return watcherGoroutines() <= before },
+	require.Eventually(t, func() bool { return watchGoroutines() <= before },
 		5*time.Second, 50*time.Millisecond, "a stopped watcher left a goroutine behind")
 }
 
@@ -287,7 +294,7 @@ func TestPluginStatusFollowsConnection(t *testing.T) {
 	runJetStream(t, port, dir)
 	p.waitForState(t, plugins.StateOK)
 	assert.Len(t, p.logger.atLevel(logging.Error), 1, "one error for the outage")
-	assert.Equal(t, 1, p.logged("receives updates again"), "one line for the recovery")
+	assert.Equal(t, 1, p.logged("every watch is open"), "one line for the recovery")
 }
 
 func TestSettingsWithoutEffectAreNamed(t *testing.T) {
@@ -328,6 +335,7 @@ func TestSettingsWithoutEffectAreNamed(t *testing.T) {
 }
 
 func TestStopDuringOutage(t *testing.T) {
+	before := watchGoroutines()
 	srv := startJetStream(t)
 	openBucket(t, srv)
 	p := startPlugin(t, srv, nil)
@@ -337,6 +345,31 @@ func TestStopDuringOutage(t *testing.T) {
 	start := time.Now()
 	p.plugin.Stop(t.Context())
 	assert.Less(t, time.Since(start), 3*time.Second, "Stop waited for a server that is gone")
+	require.Eventually(t, func() bool { return watchGoroutines() <= before },
+		5*time.Second, 50*time.Millisecond, "a stopped watcher left a goroutine behind")
+}
+
+func TestQueuedReadsFailFastInLongOutage(t *testing.T) {
+	srv := startJetStream(t)
+	openBucket(t, srv)
+	cfg := DefaultConfig()
+	cfg.ServerURL, cfg.Bucket = srv.ClientURL(), "DATA"
+	client, err := NewNATSClient(cfg, &recordingLogger{})
+	require.NoError(t, err)
+	t.Cleanup(client.conn.Close)
+
+	// The outage gets long while a read waits for another one to open the bucket.
+	client.mu.Lock()
+	failed := make(chan error, 1)
+	go func() {
+		_, err := client.getBucket()
+		failed <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	longAgo := time.Now().Add(-time.Hour)
+	client.downSince.Store(&longAgo)
+	client.mu.Unlock()
+	require.ErrorIs(t, <-failed, nats.ErrDisconnected)
 }
 
 func TestLongOutageOnlyFailsReadsFromServer(t *testing.T) {
@@ -444,13 +477,15 @@ func TestClientErrorsHideDetails(t *testing.T) {
 	assert.NotContains(t, strings.Join(logger.all(), "\n"), private)
 }
 
-func TestReconfigureKeepsReportingStatus(t *testing.T) {
+func TestReconfigureKeepsRootTenantAndStatus(t *testing.T) {
 	srv := startJetStream(t)
-	openBucket(t, srv)
+	_, kv := openBucket(t, srv)
 	p := startPlugin(t, srv, nil)
 	config := *p.plugin.config
 	p.plugin.Reconfigure(t.Context(), &config)
 	p.waitForState(t, plugins.StateOK)
+	putString(t, kv, "root.role", "new")
+	p.waitForValue(t, "/role", "new")
 
 	broken := config
 	broken.ServerURL = "nats://127.0.0.1:invalid"

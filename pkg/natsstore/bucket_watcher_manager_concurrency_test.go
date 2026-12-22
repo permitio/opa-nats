@@ -276,9 +276,9 @@ func TestGetOrCreateWatcher_DoesNotDeadlockOnReader(t *testing.T) {
 // To exercise the failure mode rather than rely on a no-op Stop (a
 // stub *BucketWatcher{} with started=false would short-circuit at
 // "if !gw.started"), the preloaded watcher is a real BucketWatcher
-// driven by a stub nats.KeyWatcher. The KeyWatcher's Stop blocks on
-// stopGate — which holds the entire BucketWatcher.Stop in flight at
-// the inner watcher.Stop() step. While that gate is held, the test
+// driven by a stub nats.KeyWatcher. An open write transaction on its
+// store holds the entire BucketWatcher.Stop in flight at the
+// cleanOPAStore step. While that transaction is open, the test
 // asserts HasWatcher (gwm.mu.RLock) remains responsive: if a future
 // regression moved evictedWatcher.Stop() back inside gwm.mu.Lock, the
 // HasWatcher loop would block on RLock and the test would fail.
@@ -286,13 +286,14 @@ func TestGetOrCreateWatcher_DoesNotDeadlockOnEviction(t *testing.T) {
 	m := newTestManager(t, 1) // capacity=1 so any new bucket evicts the existing one
 
 	// Preloaded watcher: a real BucketWatcher whose Stop is gated at the
-	// inner KeyWatcher.Stop step. We start its watchLoop so the
+	// cleanOPAStore step. We start its watchLoop so the
 	// watcherLoopStopSignal handshake works, otherwise Stop would block
 	// forever on the unbuffered receive.
-	stopGate := make(chan struct{})
-	preloaded := newRealBucketWatcher("preloaded", inmem.New(), &stubKeyWatcher{
-		updates:  make(chan nats.KeyValueEntry),
-		stopGate: stopGate,
+	store := inmem.New()
+	stopGate, err := store.NewTransaction(t.Context(), storage.WriteParams)
+	require.NoError(t, err)
+	preloaded := newRealBucketWatcher("preloaded", store, &stubKeyWatcher{
+		updates: make(chan nats.KeyValueEntry),
 	})
 	go preloaded.watchLoop()
 	m.watchers.Add("preloaded", preloaded)
@@ -339,7 +340,7 @@ func TestGetOrCreateWatcher_DoesNotDeadlockOnEviction(t *testing.T) {
 		// good — eviction is gated, HasWatcher loop has had time to assert
 	}
 
-	close(stopGate)
+	store.Abort(t.Context(), stopGate)
 
 	select {
 	case err := <-created:
@@ -521,4 +522,22 @@ func TestWatcherClosedUpdatesRetryUntilStop(t *testing.T) {
 	}
 	// The bucket never materialized. Aborting its cleanup must not also commit.
 	require.NoError(t, watcher.Stop())
+}
+
+func TestStopDoesNotWaitForNATS(t *testing.T) {
+	stopGate := make(chan struct{})
+	defer close(stopGate)
+	watcher := newRealBucketWatcher("gated", inmem.New(), &stubKeyWatcher{
+		updates:  make(chan nats.KeyValueEntry),
+		stopGate: stopGate,
+	})
+	go watcher.watchLoop()
+	stopped := make(chan error, 1)
+	go func() { stopped <- watcher.Stop() }()
+	select {
+	case err := <-stopped:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop waited for the subscription to end")
+	}
 }
