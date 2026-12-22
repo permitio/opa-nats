@@ -475,8 +475,12 @@ func (p *Plugin) Reconfigure(ctx context.Context, config any) {
 	p.factory.mu.Lock()
 	p.bucketDataManager = bucketDataManager
 	p.factory.mu.Unlock()
-	p.reportHealth("")
-	bucketDataManager.natsClient.updateHealth(func() { bucketDataManager.natsClient.plugin = p })
+
+	// Watch the root tenant again and report the new connection.
+	if err := p.Start(ctx); err != nil {
+		p.logger.Error("Failed to watch the root tenant again during reconfiguration")
+		return
+	}
 
 	p.logger.Info("NATS K/V data injection plugin reconfigured successfully")
 }

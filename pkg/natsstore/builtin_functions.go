@@ -67,9 +67,6 @@ func (gdm *BucketDataManager) Stop(_ context.Context) error {
 	// NewBucketDataManager opens its connection before Start, including on startup failures.
 	defer gdm.natsClient.conn.Close()
 	gdm.natsClient.updateHealth(func() { gdm.natsClient.plugin = nil })
-	if gdm.natsClient.down(0) {
-		gdm.natsClient.conn.Close() // Each watcher would wait for an answer that can't come.
-	}
 	if !gdm.started {
 		return nil
 	}

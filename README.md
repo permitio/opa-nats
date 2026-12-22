@@ -125,7 +125,7 @@ have no effect, and the plugin logs a warning that names the ones you set.
 OPA needs NATS to start. If NATS goes away later, OPA keeps the last data it received.
 The plugin status is then `ERROR`, as it is while a tenant's watch has ended. Only
 `GET /health?plugins` shows it. Don't use that in a liveness probe, because OPA can't
-restart without NATS.
+restart without NATS. If OPA's `status` service is slow, changes can delay `/health`.
 
 For authentication, choose one method. The plugin checks `credentials` (a file path),
 then `user_jwt` with `user_nkey_seed`, then `token`, then `username` with `password`.

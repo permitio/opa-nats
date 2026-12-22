@@ -193,7 +193,7 @@ func (nc *NATSClient) updateHealth(change func()) {
 	}
 	nc.problem = problem
 	if problem == "" {
-		nc.logger.Info("OPA receives updates again")
+		nc.logger.Info("NATS is connected and every watch is open")
 	} else {
 		nc.logger.Error("OPA keeps the last data it received: %s", problem)
 	}
@@ -207,7 +207,7 @@ func (nc *NATSClient) checkBucket() {
 	for log := nc.logger.Warn; !nc.down(0); time.Sleep(retryWait) {
 		info, err := nc.js.StreamInfo("KV_" + nc.config.Bucket)
 		if err != nil {
-			log("Failed to check bucket %s, retrying: %v", nc.config.Bucket, err)
+			log("Failed to check if bucket %s was re-created, retrying", nc.config.Bucket)
 			log = nc.logger.Debug // Warn once per outage.
 			continue
 		}
@@ -252,6 +252,9 @@ func (nc *NATSClient) getBucket() (nats.KeyValue, error) {
 	defer nc.mu.Unlock()
 	if nc.bucket != nil {
 		return nc.bucket, nil
+	}
+	if nc.down(failFastAfter) { // It may have waited for the lock.
+		return nil, nats.ErrDisconnected
 	}
 	kv, err := nc.js.KeyValue(nc.config.Bucket)
 	if err != nil {
