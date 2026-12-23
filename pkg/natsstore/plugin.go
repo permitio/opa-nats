@@ -3,11 +3,13 @@ package natsstore
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/open-policy-agent/opa/v1/ast"
 	"github.com/open-policy-agent/opa/v1/logging"
 	"github.com/open-policy-agent/opa/v1/plugins"
@@ -62,11 +64,11 @@ func (f *PluginFactory) watchBucketBuiltin(bctx rego.BuiltinContext, inputTerm *
 	}
 
 	// Bucket not watched yet - load data into cache and start watching
-	bucketGjson, err := f.loadTenantAsGJSON(bctx.Context, bucketName)
+	snapshot, err := f.loadTenantSnapshot(bctx.Context, bucketName)
 	if err != nil {
 		// Surface the error instead of failing open to "not watched". With the
 		// single muxed bucket, an absent *tenant* yields zero keys (handled by
-		// loadTenantAsGJSON returning a Null result, no error), so a
+		// loadTenantSnapshot returning a Null result, no error), so a
 		// nats.ErrBucketNotFound here means the *configured* bucket is missing —
 		// a deployment misconfiguration. Returning false would silently evaluate
 		// policy against missing data; this is consistent with get_data, which
@@ -74,9 +76,10 @@ func (f *PluginFactory) watchBucketBuiltin(bctx rego.BuiltinContext, inputTerm *
 		return nil, fmt.Errorf("failed to load bucket data: %w", err)
 	}
 
-	// Store gjson data in ND builtin cache for this query
+	// Store the snapshot in ND builtin cache for this query. A key that could not
+	// be read fails only the get_data calls that need it, never this one.
 	cacheKey := getDataCacheKey(bucketName)
-	bctx.Cache.Put(cacheKey, bucketGjson)
+	bctx.Cache.Put(cacheKey, snapshot)
 
 	// Start watching asynchronously (no OPA store writes during query)
 	go func() {
@@ -101,15 +104,11 @@ func (f *PluginFactory) getDataBuiltin(bctx rego.BuiltinContext, bucketTerm *ast
 	}
 	dotNotationKey := string(keyValue)
 
-	// Try to get gjson data from cache first
+	// Try to get the snapshot from cache first
 	cacheKey := getDataCacheKey(bucketName)
 	if cachedValue, ok := bctx.Cache.Get(cacheKey); ok {
-		if bucketGjson, ok := cachedValue.(*gjson.Result); ok {
-			result := bucketGjson.Get(dotNotationKey)
-			if result.Exists() {
-				return f.gjsonResultToASTTerm(result), nil
-			}
-			return ast.NullTerm(), nil
+		if snapshot, ok := cachedValue.(*tenantSnapshot); ok {
+			return f.snapshotTerm(snapshot, bucketName, dotNotationKey)
 		}
 	}
 
@@ -118,22 +117,48 @@ func (f *PluginFactory) getDataBuiltin(bctx rego.BuiltinContext, bucketTerm *ast
 		bdm.logger.Warn("Cache miss for bucket %s, key %s. Loading from NATS.", bucketName, dotNotationKey)
 	}
 
-	bucketGjson, err := f.loadTenantAsGJSON(bctx.Context, bucketName)
+	snapshot, err := f.loadTenantSnapshot(bctx.Context, bucketName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load bucket data: %w", err)
 	}
 
-	// Cache the gjson data for subsequent calls in this query
-	bctx.Cache.Put(cacheKey, bucketGjson)
+	// Cache the snapshot for subsequent calls in this query
+	bctx.Cache.Put(cacheKey, snapshot)
 
-	// Get the requested value using gjson
-	result := bucketGjson.Get(dotNotationKey)
-	if result.Exists() {
-		return f.gjsonResultToASTTerm(result), nil
+	return f.snapshotTerm(snapshot, bucketName, dotNotationKey)
+}
+
+// tenantSnapshot is one read of a tenant's keys, shared by every lookup in a query.
+type tenantSnapshot struct {
+	data gjson.Result
+	// failed holds the tenant-relative keys that exist but could not be read.
+	failed []string
+}
+
+// snapshotTerm returns the value at path, or null when nothing is stored there.
+// It returns an error when a key that could not be read belongs to the answer:
+// policies must be able to tell "not there" from "not known".
+func (f *PluginFactory) snapshotTerm(snapshot *tenantSnapshot, tenant, path string) (*ast.Term, error) {
+	for _, key := range snapshot.failed {
+		if pathNeedsKey(path, key) {
+			return nil, fmt.Errorf("failed to read key %s for tenant %s", key, tenant)
+		}
 	}
+	result := snapshot.data.Get(path)
+	if !result.Exists() {
+		return ast.NullTerm(), nil
+	}
+	return f.gjsonResultToASTTerm(result), nil
+}
 
-	// Key not found
-	return ast.NullTerm(), nil
+// pathNeedsKey reports whether the value at a gjson path depends on a key: the
+// path is the key, is below it, or is above it. Wildcards, queries and modifiers
+// can reach any key, so a path that uses them depends on every key.
+func pathNeedsKey(path, key string) bool {
+	if strings.ContainsAny(path, `*?|#@!{[(\`) {
+		return true
+	}
+	return path == key || strings.HasPrefix(path, key+".") || strings.HasPrefix(key, path+".")
 }
 
 // buildTenantJSON builds a tenant-relative JSON document from muxed keys.
@@ -141,22 +166,27 @@ func (f *PluginFactory) getDataBuiltin(bctx rego.BuiltinContext, bucketTerm *ast
 // resulting tree is tenant-relative (e.g. "t1.members" -> "members"). Keys
 // outside the tenant's subtree are skipped.
 //
-// get returns the raw value bytes for a full key, or nil to signal the key
-// should be SKIPPED (e.g. its Get failed) — a skipped key is omitted entirely
-// rather than written as an explicit null, since a key flipping to null can
-// change an authz decision. A non-JSON value is stored as a JSON string,
-// mirroring loadSingleKey, so this read path and the bulk-load path agree.
-func buildTenantJSON(tenant string, keys []string, get func(key string) []byte) []byte {
+// get returns the raw value bytes for a full key. A key deleted since it was
+// listed is omitted. A key whose get fails is omitted too, and its
+// tenant-relative name is returned in failed. Neither is written as an explicit
+// null, since a key flipping to null can change an authz decision. A non-JSON
+// value is stored as a JSON string, mirroring loadSingleKey, so this read path
+// and the bulk-load path agree.
+func buildTenantJSON(tenant string, keys []string, get func(key string) ([]byte, error)) (jsonBytes []byte, failed []string) {
 	prefix := tenant + "."
-	jsonBytes := []byte("{}")
+	jsonBytes = []byte("{}")
 	for _, k := range keys {
 		sub, ok := strings.CutPrefix(k, prefix)
 		if !ok || sub == "" {
 			continue // not this tenant's key, or the bare tenant token
 		}
-		value := get(k)
-		if value == nil {
-			continue // get failed for this key — skip, don't inject null
+		value, err := get(k)
+		if errors.Is(err, nats.ErrKeyNotFound) {
+			continue // deleted after it was listed
+		}
+		if err != nil {
+			failed = append(failed, sub)
+			continue
 		}
 		if !json.Valid(value) {
 			// Non-JSON stored value: keep it as a JSON string instead of
@@ -173,13 +203,15 @@ func buildTenantJSON(tenant string, keys []string, get func(key string) []byte) 
 		}
 		jsonBytes = next
 	}
-	return jsonBytes
+	return jsonBytes, failed
 }
 
-// loadTenantAsGJSON builds a tenant-relative gjson document by reading ONLY the
+// loadTenantSnapshot builds a tenant-relative document by reading ONLY the
 // tenant's slice of the muxed bucket (prefix-filtered), with the "<tenant>."
-// prefix stripped so callers address keys tenant-relatively.
-func (f *PluginFactory) loadTenantAsGJSON(ctx context.Context, tenant string) (*gjson.Result, error) {
+// prefix stripped so callers address keys tenant-relatively. A key that could not
+// be read doesn't fail the load: the snapshot records it for the lookups that
+// need it.
+func (f *PluginFactory) loadTenantSnapshot(ctx context.Context, tenant string) (*tenantSnapshot, error) {
 	bdm := f.getBucketDataManager()
 	if bdm == nil {
 		return nil, fmt.Errorf("bucket data manager not available")
@@ -191,7 +223,7 @@ func (f *PluginFactory) loadTenantAsGJSON(ctx context.Context, tenant string) (*
 		return nil, fmt.Errorf("failed to list keys for tenant %s: %w", tenant, err)
 	}
 	if len(keys) == 0 {
-		return &gjson.Result{Type: gjson.Null}, nil
+		return &tenantSnapshot{data: gjson.Result{Type: gjson.Null}}, nil
 	}
 
 	kv, err := bdm.natsClient.getBucket()
@@ -199,19 +231,16 @@ func (f *PluginFactory) loadTenantAsGJSON(ctx context.Context, tenant string) (*
 		return nil, fmt.Errorf("failed to get bucket: %w", err)
 	}
 
-	jsonBytes := buildTenantJSON(tenant, keys, func(key string) []byte {
+	jsonBytes, failed := buildTenantJSON(tenant, keys, func(key string) ([]byte, error) {
 		entry, err := kv.Get(key)
 		if err != nil {
-			// Return nil so buildTenantJSON omits the key instead of writing an
-			// explicit null on a transient Get error.
 			bdm.logger.Warn("Skipping key %s for tenant %s: get failed: %v", key, tenant, err)
-			return nil
+			return nil, err
 		}
-		return entry.Value()
+		return entry.Value(), nil
 	})
 
-	gjsonResult := gjson.ParseBytes(jsonBytes)
-	return &gjsonResult, nil
+	return &tenantSnapshot{data: gjson.ParseBytes(jsonBytes), failed: failed}, nil
 }
 
 func (f *PluginFactory) gjsonResultToASTTerm(result gjson.Result) *ast.Term {
