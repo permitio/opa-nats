@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/nats-io/nats.go"
 	"github.com/open-policy-agent/opa/v1/logging"
 	"github.com/open-policy-agent/opa/v1/storage"
 	"github.com/stretchr/testify/assert"
@@ -105,10 +106,11 @@ func TestBuildTenantJSON(t *testing.T) {
 	// caller passes only the tenant's filtered keys, but the builder must also
 	// defend against a stray foreign key sneaking in.
 	keys := []string{"t1.members", "t1.profile.name", "t2.secret"}
-	get := func(k string) []byte { return store[k] }
+	get := func(k string) ([]byte, error) { return store[k], nil }
 
-	raw := buildTenantJSON("t1", keys, get)
+	raw, failed := buildTenantJSON("t1", keys, get)
 	res := gjson.ParseBytes(raw)
+	assert.Empty(t, failed)
 
 	assert.Equal(t, []interface{}{"alice", "bob"}, res.Get("members").Value())
 	assert.Equal(t, "acme", res.Get("profile.name").String())
@@ -119,25 +121,28 @@ func TestBuildTenantJSON(t *testing.T) {
 	assert.False(t, res.Get("t2.secret").Exists())
 }
 
-func TestBuildTenantJSON_SkipsFailedGetAndQuotesNonJSON(t *testing.T) {
-	keys := []string{"t1.ok", "t1.failed", "t1.plain"}
-	get := func(k string) []byte {
+func TestBuildTenantJSON_ReportsFailedGetAndQuotesNonJSON(t *testing.T) {
+	keys := []string{"t1.ok", "t1.failed", "t1.deleted", "t1.plain"}
+	get := func(k string) ([]byte, error) {
 		switch k {
 		case "t1.ok":
-			return []byte(`{"a":1}`)
-		case "t1.failed":
-			return nil // get failed for this key
+			return []byte(`{"a":1}`), nil
+		case "t1.deleted":
+			return nil, nats.ErrKeyNotFound // deleted after it was listed
 		case "t1.plain":
-			return []byte("not-json")
+			return []byte("not-json"), nil
 		}
-		return nil
+		return nil, nats.ErrTimeout
 	}
 
-	res := gjson.ParseBytes(buildTenantJSON("t1", keys, get))
+	raw, failed := buildTenantJSON("t1", keys, get)
+	res := gjson.ParseBytes(raw)
 
-	// a failed get omits the key entirely — it must NOT become an explicit null
-	// (a key flipping to null can change an authz decision).
+	// Only the key that exists and could not be read is reported. A deleted key is
+	// simply not there. Neither may become an explicit null.
+	assert.Equal(t, []string{"failed"}, failed)
 	assert.False(t, res.Get("failed").Exists())
+	assert.False(t, res.Get("deleted").Exists())
 	// valid JSON is preserved as-is
 	assert.Equal(t, float64(1), res.Get("ok.a").Value())
 	// a non-JSON value is stored as a JSON string (mirrors loadSingleKey) instead

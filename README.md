@@ -79,7 +79,9 @@ dot-separated parts define the path. Store JSON values for structured data.
   and returns `false`. That first `false` is about watcher readiness.
 - `nats.kv.get_data(tenant, path)` reads a tenant-relative path such as `"members.sam"`.
   It uses the query's snapshot when available, otherwise it reads from NATS.
-  A missing path returns `null`.
+  A missing path returns `null`. If a key in the answer could not be read, the call fails
+  and its value is undefined, so rules can tell missing data from a failed read. Reads of
+  other paths still answer.
 - The optional root tenant loads at startup and stays outside the ordinary watcher
   limit. Its keys mount at the root of `data`. Restrict writes to that tenant.
 
