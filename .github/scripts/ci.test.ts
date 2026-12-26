@@ -5,13 +5,26 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { parse } from 'yaml';
-import { WEBHOOK } from '#ci/slack-testing.ts';
+
+interface Step {
+  name?: string;
+  id?: string;
+  if?: string;
+  uses?: string;
+  run?: string;
+  env?: Record<string, string>;
+  with?: Record<string, unknown>;
+  'continue-on-error'?: boolean;
+}
 
 interface Job {
   name: string;
   if?: string;
+  needs?: string | string[];
+  outputs?: Record<string, string>;
+  'continue-on-error'?: boolean;
   'timeout-minutes': number;
-  steps: { run?: string }[];
+  steps: Step[];
 }
 
 interface Workflow {
@@ -23,8 +36,44 @@ interface Workflow {
   };
 }
 
-const workflow = parse(readFileSync('.github/workflows/pr_checks.yml', 'utf8')) as Workflow;
+function read(name: string): unknown {
+  return parse(readFileSync(`.github/workflows/${name}.yml`, 'utf8'));
+}
+
+const workflow = read('pr_checks') as Workflow;
 const { jobs } = workflow;
+const release = read('release-notice') as { jobs: { notify: Job } };
+const security = read('security') as { jobs: Record<string, Job> & { notify: Job } };
+const posts = [
+  {
+    file: 'pr_checks.yml',
+    job: jobs.alert,
+    message: 'checks',
+    secret: 'PERMITIO_RND_SLACK_WEBHOOK_URL',
+    noWebhook: 'warn',
+    text: ':rotating_light: permitio/opa-nats CI did not pass on main.',
+  },
+  {
+    file: 'release-notice.yml',
+    job: release.jobs.notify,
+    message: 'release',
+    secret: 'PERMITIO_RND_SLACK_WEBHOOK_URL',
+    noWebhook: undefined,
+    text:
+      ':rotating_light: GitHub published a release of permitio/opa-nats. ' +
+      'The release announcement could not be sent.',
+  },
+  {
+    file: 'security.yml',
+    job: security.jobs.notify,
+    message: 'security-scan',
+    secret: 'PERMITIO_SECURITY_ALERTS_SLACK_WEBHOOK_URL',
+    noWebhook: undefined,
+    text:
+      ':rotating_light: Security alert: the weekly security scan of permitio/opa-nats ' +
+      "could not post its results, so nothing is known about this week's scan.",
+  },
+];
 
 test('CI protects every PR and requires every relevant job', () => {
   assert.deepEqual(workflow.on, { pull_request: null, push: { branches: ['main'] } });
@@ -69,31 +118,144 @@ function tempDirectory(context: TestContext) {
   return folder;
 }
 
-test('a failed gate on main links the run, and a refused Slack post fails', (context) => {
-  const alert = jobs.alert.steps[0]?.run;
-  assert.ok(alert);
-  const folder = tempDirectory(context);
-  writeFileSync(join(folder, 'curl'), '#!/usr/bin/env bash\nset -euo pipefail\ncat\nexit 22\n', {
-    mode: 0o700,
+for (const { file, job, message, secret, noWebhook, text } of posts) {
+  const [post, fallback] = job.steps.slice(-2);
+  assert.ok(post && fallback);
+
+  test(`${file} posts with the pinned action, and only its last two steps read the webhook`, () => {
+    const webhook = `\${{ secrets.${secret} }}`;
+    assert.match(post.uses ?? '', /^permitio\/actions\/slack-notify@[a-f0-9]{40}$/u);
+    assert.equal(post.id, 'post');
+    assert.equal(post.with?.['message'], message);
+    assert.equal(post.with?.['needs'], '${{ toJSON(needs) }}');
+    assert.equal(post.with?.['webhook-url'], webhook);
+    assert.equal(fallback.env?.['WEBHOOK'], webhook);
+    assert.doesNotMatch(JSON.stringify(job.steps.slice(0, -2)), /secrets\./u);
+    assert.equal(fallback.if, "${{ always() && steps.post.outputs.outcome == '' }}");
+    // A message that was not posted fails the run, and a dry run posts nothing.
+    for (const part of [job, post, fallback]) assert.equal(part['continue-on-error'], undefined);
+    assert.equal(post.with?.['if-no-webhook'], noWebhook);
+    assert.equal(post.with?.['dry-run'], undefined);
   });
-  const run = (webhook: string) =>
-    spawnSync('bash', ['-euo', 'pipefail', '-c', alert], {
-      encoding: 'utf8',
+
+  test(`${file} posts a fixed text when the action did not start`, (context) => {
+    const folder = tempDirectory(context);
+    writeFileSync(
+      join(folder, 'curl'),
+      '#!/usr/bin/env bash\nset -euo pipefail\n' +
+        '[[ "$*" == *--fail* && "$*" != *hooks.slack.com* ]] || exit 3\ncat >payload.json\n' +
+        'while [[ $1 != --config ]]; do shift; done\ncat "$2" >config\nexit "$STATUS"\n',
+      { mode: 0o700 },
+    );
+    // Nothing escapes the text, so these are all the values that it can hold.
+    const values: Record<string, string> = {
+      'github.server_url': 'https://github.com',
+      'github.repository': 'permitio/opa-nats',
+      'github.run_id': '42',
+    };
+    const fill = (value = '') =>
+      value.replaceAll(/\$\{\{ (.+?) \}\}/gu, (_match, name: string) => {
+        assert.ok(values[name], `${name} is not a value for this text`);
+        return values[name];
+      });
+    const url = 'https://hooks.slack.com/services/T000/B000/planted';
+    const script = fallback.run ?? '';
+    assert.doesNotMatch(script, /\$\{\{/u);
+    const run = (status: string) =>
+      spawnSync('bash', ['-euo', 'pipefail', '-c', script], {
+        cwd: folder,
+        encoding: 'utf8',
+        env: {
+          PATH: `${folder}:${process.env['PATH']}`,
+          WEBHOOK: url,
+          TEXT: fill(fallback.env?.['TEXT']),
+          RUN: fill(fallback.env?.['RUN']),
+          STATUS: status,
+        },
+      });
+    assert.equal(run('0').status, 0);
+    const link = '<https://github.com/permitio/opa-nats/actions/runs/42|View the run>';
+    const payload = readFileSync(join(folder, 'payload.json'), 'utf8');
+    assert.deepEqual(JSON.parse(payload), { text: `${text} ${link}` });
+    assert.equal(readFileSync(join(folder, 'config'), 'utf8'), `url = "${url}"\n`);
+    const refused = run('22');
+    assert.equal(refused.status, 22);
+    assert.doesNotMatch(refused.stdout + refused.stderr, /planted/u);
+  });
+}
+
+test('the CI alert runs after a CI result on main that is not a success', () => {
+  assert.equal(jobs.alert.needs, 'ci');
+  assert.equal(
+    jobs.alert.if,
+    "always() && github.ref == 'refs/heads/main' && needs.ci.result != 'success'",
+  );
+});
+
+test('the release announcement knows the tag of the latest release, or its run fails', (context) => {
+  const [latest, post] = release.jobs.notify.steps;
+  assert.ok(latest?.run && post);
+  assert.equal(post.if, '${{ always() }}');
+  assert.equal(post.with?.['steps'], '${{ toJSON(steps) }}');
+  const config = JSON.parse(String(post.with['config'])) as { latest: string };
+  assert.equal(config.latest, `{steps.${latest.id}.outputs.tag}`);
+  const folder = tempDirectory(context);
+  const output = join(folder, 'output');
+  const run = (body: string) => {
+    writeFileSync(join(folder, 'gh'), `#!/usr/bin/env bash\nset -euo pipefail\n${body}\n`, {
+      mode: 0o700,
+    });
+    writeFileSync(output, '');
+    const { status } = spawnSync('bash', ['-euo', 'pipefail', '-c', latest.run ?? ''], {
       env: {
         PATH: `${folder}:${process.env['PATH']}`,
-        WEBHOOK: webhook,
-        GITHUB_SERVER_URL: 'https://github.com',
-        GITHUB_REPOSITORY: 'example/sdk',
-        GITHUB_RUN_ID: '123',
+        GITHUB_REPOSITORY: 'permitio/opa-nats',
+        GITHUB_OUTPUT: output,
       },
     });
-  const missing = run('');
-  assert.equal(missing.status, 0);
-  assert.match(missing.stdout, /notice/u);
-  assert.equal(run('https://example.invalid').status, 1);
-  const refused = run(WEBHOOK);
-  assert.equal(refused.status, 22);
-  assert.match(refused.stdout, /example\/sdk\/actions\/runs\/123/u);
+    return { status, output: readFileSync(output, 'utf8') };
+  };
+  const answer = `[[ "$*" == 'api repos/permitio/opa-nats/releases/latest --jq .tag_name' ]] || exit 3`;
+  assert.deepEqual(run(`${answer}; echo v1.2.3`), { status: 0, output: 'tag=v1.2.3\n' });
+  for (const body of ['exit 1', 'exit 0']) {
+    assert.deepEqual(run(body), { status: 1, output: '' });
+  }
+});
+
+test('the weekly message covers every scan and names what the workflow has', () => {
+  const { notify, ...scans } = security.jobs;
+  assert.deepEqual([notify.needs].flat().toSorted(), Object.keys(scans).toSorted());
+  for (const step of notify.steps) assert.match(step.if ?? '', /^\$\{\{ always\(\)/u, step.name);
+  const post = notify.steps.at(-2);
+  assert.equal(post?.with?.['steps'], '${{ toJSON(steps) }}');
+  const { parts } = JSON.parse(String(post.with?.['config'])) as {
+    parts: { type: string; format?: string; job?: string; step?: string; file?: string }[];
+  };
+  assert.deepEqual(parts.flatMap(({ job }) => job ?? []).toSorted(), Object.keys(scans).toSorted());
+  const ids = notify.steps.map((step) => step.id);
+  for (const { step } of parts) assert.ok(step === undefined || ids.includes(step), step);
+
+  const download = notify.steps.find(({ id }) => id === 'download');
+  assert.equal(download?.['continue-on-error'], true);
+  assert.equal(download.with?.['pattern'], '*-audit');
+  assert.equal(download.with?.['merge-multiple'], true);
+  const folder = String(download.with?.['path']).replace('${{ runner.temp }}', '');
+  // The action reads what the scanners wrote, not the summaries of audit-runtime.sh.
+  const files = { govulncheck: 'go-raw.json', trivy: 'image-raw.json', 'pnpm-audit': 'audit.json' };
+  const reports = parts.filter(({ type }) => type === 'report');
+  assert.deepEqual(
+    Object.fromEntries(reports.map(({ format, file }) => [format, file])),
+    Object.fromEntries(
+      Object.entries(files).map(([format, file]) => [format, `{env.RUNNER_TEMP}${folder}/${file}`]),
+    ),
+  );
+  for (const { job = '', step, file } of reports) {
+    assert.equal(step, 'download');
+    const upload = scans[job]?.steps.at(-1)?.with;
+    assert.match(String(upload?.['name']), /-audit$/u);
+    assert.equal(upload?.['path'], `\${{ runner.temp }}/${file?.split('/').at(-1)}`);
+  }
+  assert.ok(scans['gitleaks']?.outputs?.['findings']);
 });
 
 test('an unverified Gitleaks download is rejected before extraction', (context) => {
@@ -212,7 +374,11 @@ test('Go and Trivy distinguish findings from scan failures', (context) => {
     });
   };
   write('govulncheck', 'cat "$RUNNER_TEMP/fixture"');
-  write('trivy', 'cp "$RUNNER_TEMP/fixture" "$RUNNER_TEMP/image-raw.json"');
+  write(
+    'trivy',
+    '[[ "$*" == *--list-all-pkgs* ]] || exit 3; ' +
+      'cp "$RUNNER_TEMP/fixture" "$RUNNER_TEMP/image-raw.json"',
+  );
   const run = (scanner: string, raw: string) => {
     writeFileSync(join(folder, 'fixture'), raw);
     return spawnSync(
@@ -236,6 +402,7 @@ test('Go and Trivy distinguish findings from scan failures', (context) => {
     .map((item) => JSON.stringify(item))
     .join('\n');
   assert.equal(run('go', go), 0);
+  assert.equal(readFileSync(join(folder, 'go-raw.json'), 'utf8'), go);
   assert.equal(run('go', `${go}\n{"finding":{"osv":"GO-1","trace":[{"module":"demo"}]}}`), 1);
   assert.equal(run('go', `${go}\n{"finding":{}}`), 2);
   assert.equal(run('image', image('HIGH', 'v2')), 1);

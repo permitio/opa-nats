@@ -20,8 +20,9 @@ go)
   ' "$raw" >"$report" || exit 2
   ;;
 image)
+  # The weekly message counts the packages, and refuses a target without any.
   trivy image --image-src docker --scanners vuln --format json --output "$raw" \
-    --disable-telemetry --skip-version-check --no-progress opa-nats:ci || exit 2
+    --list-all-pkgs --disable-telemetry --skip-version-check --no-progress opa-nats:ci || exit 2
   # Confirm Trivy inspected the plugin binary, even for a minimal base with no package database.
   jq -e '
     if .ArtifactType == "container_image" and (.Results | type == "array")

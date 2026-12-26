@@ -80,8 +80,19 @@ pnpm test
 Keep lockfiles and checksums with dependency changes. Review workflow actions and
 container image digests against the upstream version before updating their pins.
 The weekly [security workflow](.github/workflows/security.yml) checks Go vulnerabilities,
-the image, pnpm dependencies, Git history and the Dependabot queue. Use
-`node .github/scripts/slack-previews.ts` to render local previews with mock webhooks.
+the image, pnpm dependencies, Git history and the Dependabot queue.
+
+## Slack messages
+
+The [`slack-notify`][slack-notify] action posts a failed CI run on `main` and each published
+GitHub release to the R&D channel, and the security scan to the security channel. A clean scan
+posts nothing. To change a message, edit the `config` of its step in `pr_checks.yml`,
+`release-notice.yml` or `security.yml`. The action's README lists the keys.
+
+To try a message, set `dry-run: true` on the step. The action then posts nothing, fails if the
+configuration is wrong, and sets the message as its output `payload`. The CI and security jobs
+run only on `main`, so also change their `if` on a test branch. Run logs are public. Do not
+print the message of the security scan.
 
 ## Example stack
 
@@ -110,3 +121,4 @@ is published. Keep [CHANGELOG.md](CHANGELOG.md) aligned with published versions 
 
 [coverage]: .github/scripts/changed-coverage.ts
 [api]: .github/scripts/check-api.sh
+[slack-notify]: https://github.com/permitio/actions/tree/main/slack-notify

@@ -20,7 +20,6 @@ go.work.sum
 .cache/
 node_modules/
 .pnpm-store/
-.github/scripts/slack-previews/
 .idea/
 .DS_Store
 .vscode/*
