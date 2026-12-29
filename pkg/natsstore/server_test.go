@@ -11,7 +11,6 @@ import (
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/open-policy-agent/opa/v1/ast"
-	"github.com/open-policy-agent/opa/v1/plugins"
 	"github.com/open-policy-agent/opa/v1/rego"
 	"github.com/open-policy-agent/opa/v1/storage"
 	"github.com/open-policy-agent/opa/v1/storage/inmem"
@@ -23,11 +22,17 @@ import (
 // startJetStream creates a private loopback server and storage directory for this test.
 func startJetStream(t *testing.T) *server.Server {
 	t.Helper()
+	return runJetStream(t, -1, t.TempDir())
+}
+
+// runJetStream starts a loopback server on port, or on a free one for -1, with the data in dir.
+func runJetStream(t *testing.T, port int, dir string) *server.Server {
+	t.Helper()
 	s, err := server.NewServer(&server.Options{
 		Host:      "127.0.0.1",
-		Port:      -1,
+		Port:      port,
 		JetStream: true,
-		StoreDir:  t.TempDir(),
+		StoreDir:  dir,
 		NoLog:     true,
 		NoSigs:    true,
 	})
@@ -83,7 +88,7 @@ func TestTLSConfiguration(t *testing.T) {
 
 func TestPluginClosesProbeAndLiveConnections(t *testing.T) {
 	srv := startJetStream(t)
-	manager := &plugins.Manager{Store: inmem.New()}
+	manager := newPluginManager(t, &recordingLogger{})
 	factory := NewPluginFactory()
 	config, err := json.Marshal(map[string]string{"server_url": srv.ClientURL(), "bucket": "TEST"})
 	require.NoError(t, err)
@@ -122,7 +127,7 @@ func TestBuiltinTenantCacheAndWatch(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	manager := &plugins.Manager{Store: inmem.New()}
+	manager := newPluginManager(t, &recordingLogger{})
 	factory := NewPluginFactory()
 	raw, err := json.Marshal(map[string]string{
 		"server_url": srv.ClientURL(), "bucket": "TENANTS", "root_tenant": "root",
